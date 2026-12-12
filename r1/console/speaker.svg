@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 460" role="img" aria-label="R1 speaker">
+<defs>
+  <linearGradient id="shell"><stop stop-color="#191928"/><stop offset=".34" stop-color="#55576b"/><stop offset=".72" stop-color="#2b2a3c"/><stop offset="1" stop-color="#151521"/></linearGradient>
+  <linearGradient id="light"><stop stop-color="#74e8ff"/><stop offset=".52" stop-color="#9275ff"/><stop offset="1" stop-color="#ff9ac4"/></linearGradient>
+  <pattern id="mesh" width="6" height="6" patternUnits="userSpaceOnUse"><circle cx="2" cy="2" r="1.35" fill="#111124" fill-opacity=".6"/></pattern>
+  <path id="body" d="M55 105V355C55 432 345 432 345 355V105Z"/>
+</defs>
+<ellipse cx="200" cy="390" rx="135" ry="36" opacity=".15"/>
+<use href="#body" fill="url(#shell)"/><use href="#body" fill="url(#mesh)"/>
+<path d="M55 101v23c0 73 290 73 290 0v-23" fill="url(#shell)"/>
+<ellipse cx="200" cy="102" rx="145" ry="55" fill="#272836" stroke="#7e8091" stroke-width="3"/>
+<ellipse cx="200" cy="102" rx="132" ry="46" stroke="url(#light)" stroke-width="6" fill="none"/>
+<ellipse cx="200" cy="102" rx="103" ry="35" fill="#171823"/>
+<path d="M113 102h18m-9-6v12m147-6h18" fill="none" stroke="#eee" stroke-width="3"/>
+<ellipse cx="200" cy="102" rx="17" ry="7" fill="none" stroke="#eee" stroke-width="2"/>
+</svg>

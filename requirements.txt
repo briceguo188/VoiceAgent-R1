@@ -1,0 +1,6 @@
+aiohttp>=3.12,<4
+cryptography>=43,<60
+numpy>=1.26,<3
+sherpa-onnx>=1.12.23,<3
+edge-tts>=7,<8
+miniaudio>=1.61,<2

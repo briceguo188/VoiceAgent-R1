@@ -1,0 +1,117 @@
+/* The stage itself never sends hardware commands. */
+.hero.hero-3d,.sim-studio{
+  position:relative;isolation:isolate;
+  background:radial-gradient(ellipse at 72% 35%,#fff8 0,transparent 48%),linear-gradient(125deg,#f0f2ff 3%,#e1e2fc 51%,#d2cffa);
+  --r1-glass:#ffffff94;--r1-edge:#ffffff9c;--r1-text:#484d71
+}
+[data-theme=moon] :is(.hero.hero-3d,.sim-studio){
+  background:radial-gradient(ellipse at 70% 30%,#5c5b927d,transparent 60%),linear-gradient(126deg,#24263c 4%,#2c2e51 52%,#3d3c62);
+  --r1-glass:#1d203b77;--r1-edge:#ffffff17;--r1-text:#d1d0ec
+}
+.r1-stage{position:relative;min-width:0;display:grid;grid-template-rows:minmax(0,1fr) auto;justify-items:stretch}
+.r1-object{position:relative;width:100%;height:100%;min-height:0;min-width:0;isolation:isolate}
+.r1-static{display:block;width:100%;height:100%;object-fit:contain;position:absolute;inset:0}
+.r1-angles{display:flex;justify-self:center;align-items:center;background:var(--r1-glass);color:var(--r1-text);border:1px solid var(--r1-edge);border-radius:22px;padding:3px;gap:2px}
+.r1-angles [data-angle]{padding:0 12px;min-height:28px;font-size:12px;gap:6px;border-radius:18px}
+.r1-angles [data-angle]:hover,.r1-angles [data-angle]:focus-visible{color:var(--accent);background:var(--card)}
+.r1-angles .icon{width:14px;height:14px}
+.r1-volume{display:grid;gap:4px;min-width:0}
+.r1-volume>div{display:flex;justify-content:space-between;align-items:center;gap:8px;min-width:0}
+.r1-volume .r1-mute{color:var(--sub);font-size:13px;padding:0;min-height:25px;gap:7px}
+.r1-volume .r1-mute[aria-pressed=true] .icon{opacity:.45}
+.r1-volume .r1-mute[aria-pressed=true] span::after{content:" · 静音"}
+.r1-volume .icon{width:16px;height:16px}
+.r1-volume output{font-size:13px;min-width:36px;text-align:right;font-variant-numeric:tabular-nums}
+.r1-volume .r1-track {gap:11px}
+.r1-track [data-step]{background:var(--r1-glass,var(--soft));width:32px;min-height:32px;font-size:18px;line-height:1;color:var(--r1-text,var(--sub));padding:0;border-radius:50%;flex-shrink:0}
+.r1-track [data-step]:hover{color:var(--accent);background:var(--lav)}
+.r1-track input[type=range]{min-width:0;flex:1;height:30px;margin:0}
+.hero-3d .r1-stage{position:absolute;inset:6px 0 22px 48%}
+.hero-3d .r1-volume{width:min(46%,230px);--border:#b4b6df}
+.hero-3d .r1-volume .r1-mute{color:var(--r1-text)}
+.hero-3d .intro h2{margin:17px 0 8px}
+.hero-3d .actions{gap:8px;z-index:1;flex-wrap:wrap}
+.hero-3d .actions button{padding:0 12px;min-height:38px;font-size:13px;gap:6px}
+.hero.hero-3d{padding:25px 27px;min-height:368px;gap:18px}
+.hero-3d .actions [data-do=simulator]{background:var(--r1-glass);color:var(--r1-text)}
+.hero-3d .actions [data-do=simulator]:hover{background:var(--card);color:var(--accent)}
+#r1-sim{display:grid;grid-template-columns:minmax(345px,42%) minmax(0,1fr);gap:var(--gap);align-items:stretch}
+#r1-sim .sim-device{padding:0;overflow:hidden}
+.sim-studio{padding:21px 0 16px}
+.sim-device-head{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:0 23px}
+.sim-device-head h2{font-size:21px;letter-spacing:-.5px}
+#sim-state{font-size:13px;font-variant-numeric:tabular-nums;color:var(--r1-text);display:flex;align-items:center;gap:8px}
+#sim-state::before{content:"";width:7px;height:7px;border-radius:50%;background:currentColor}
+#r1-sim.sim-active #sim-state{color:var(--accent);font-weight:600}
+.sim-studio .r1-stage{height:clamp(320px,40vh,410px)}
+#sim-center-hint{text-align:center;font-size:12px;color:var(--r1-text);margin:11px 10px 0;line-height:1.6}
+.sim-controls{display:grid;padding:19px 23px 21px;gap:15px}
+.sim-links{display:grid;gap:10px;grid-template-columns:1fr 1fr}
+.sim-links button{padding:0 10px;min-height:41px;font-size:13px}
+.sim-chat{display:flex;flex-direction:column}
+.sim-chat #sim-log{flex:1 1 0;min-height:230px}
+#r1-sim p,#sim-note{font-size:13px;line-height:1.65;color:var(--muted)}
+.sim-chat .heading{margin:0}
+#sim-stop{min-height:32px;padding:0 12px;font-size:13px}
+#sim-stop .icon{width:15px;height:15px}
+#sim-log{height:clamp(230px,41vh,510px);overflow:auto;overscroll-behavior:contain;padding:16px 6px 16px 0;scrollbar-width:thin}
+.sim-intro{height:100%;display:flex;align-items:center;justify-content:center;gap:10px;flex-direction:column}
+.sim-intro strong{margin-bottom:3px;color:var(--sub)}
+.sim-intro button{border-radius:22px;min-height:36px;font-size:13px;font-weight:450}
+.sim-entry{margin:0 0 14px;display:flex;flex-direction:column;align-items:flex-start;gap:5px}
+.sim-entry.mine{align-items:flex-end}
+.sim-entry>div{max-width:92%;padding:10px 14px;border-radius:5px 15px 15px;background:var(--soft);white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65}
+.sim-entry.mine>div{background:var(--lav);border-radius:15px 5px 15px 15px}
+#sim-note{margin:9px 0;color:var(--sub);min-height:21px}
+.sim-compose{border:1px solid var(--border);background:var(--soft);border-radius:17px;padding:12px;margin-bottom:10px}
+.sim-compose:focus-within{border-color:var(--lilac)}
+.sim-compose textarea{display:block;resize:vertical;max-height:170px;min-height:50px;width:100%;font:inherit;color:inherit;background:none;border:none;outline:none}
+.sim-compose .actions{margin-top:8px;gap:5px}
+.sim-compose .soft{background:var(--card)}
+#sim-send{margin-left:auto}
+@media(min-width:821px) and (max-width:1060px){nav{gap:14px;font-size:13px}.tools{gap:7px}}
+
+@media(min-width:821px) and (max-width:1100px){
+ .hero.hero-3d{padding:20px;min-height:337px}
+ .hero-3d .r1-stage{left:46%;bottom:37px}
+ .hero-3d .actions button{padding:0 9px;font-size:12px}
+ .hero-3d .intro p{gap:4px;font-size:12px}
+ .hero-3d .r1-volume{width:44%}
+ .hero-3d .r1-track{gap:6px}
+ .hero-3d .intro h2{font-size:34px}
+}
+@media(max-width:820px){
+  .hero.hero-3d{min-height:320px}
+  #r1-sim{grid-template-columns:minmax(0,1fr)}
+  #r1-sim .sim-device{display:grid;grid-template-columns:minmax(300px,50%) minmax(0,1fr)}
+  .sim-studio .r1-stage{height:282px}
+  .sim-device-head{padding:0 15px}
+  .sim-controls{padding:18px;align-content:center;gap:20px}
+  .sim-chat #sim-log{flex:0 1 auto;height:clamp(230px,35vh,375px)}
+  .sim-links{grid-template-columns:1fr}
+}
+@media(max-width:590px){
+  .hero.hero-3d{padding:17px;gap:16px;min-height:306px}
+  .hero-3d .r1-stage{inset:6px 0 64px 45%}
+  .hero-3d .r1-volume{width:42%;gap:2px}
+  .hero-3d .r1-track{gap:5px}
+  .hero-3d .r1-track [data-step]{width:26px;min-height:26px;font-size:16px}
+  .hero-3d .r1-mute{font-size:11px}
+  .hero-3d .r1-mute .icon{display:none}
+  .hero-3d .intro p{flex-wrap:wrap;max-width:100px;font-size:12px;gap:2px 8px}
+  .hero-3d .intro p span,.hero-3d .intro p .icon{display:none}
+  .hero-3d .intro h2{font-size:26px;margin:13px 0 8px}
+  .hero-3d .actions{width:100%}
+  .hero-3d .actions button{flex:1;font-size:12px;padding:0 8px}
+  .hero-3d .r1-angles [data-angle]{padding:0 8px;font-size:11px;gap:4px}
+  #r1-sim .sim-device{grid-template-columns:minmax(0,1fr)}
+  .sim-studio{padding:16px 0 12px}
+  .sim-studio .r1-stage{height:clamp(255px,70vw,320px)}
+  .sim-device-head h2{font-size:18px}
+  .sim-controls{padding:13px 16px;gap:11px}
+  .sim-links{grid-template-columns:1fr 1fr}
+  #r1-sim p,#sim-note{font-size:12px}
+  #r1-sim :is(.soft,.primary){font-size:13px;padding:0 11px;min-height:37px}
+  .sim-compose{padding:9px}
+}
+@media(max-width:380px){nav a{font-size:9px}#r1-sim .actions button{padding:0 7px;gap:4px}.hero-3d .r1-angles [data-angle]{padding:0 7px}.hero-3d .r1-volume .r1-mute[aria-pressed=true] span::after{content:""}}
