@@ -1,4 +1,4 @@
-"""VoiceAgent R1: one private HTTPS/WSS gateway, no device discovery or account sync."""
+"""VoiceAgent R1: one private HTTPS/WSS gateway with Traditional and MOSS-Live-1.1 engines."""
 import asyncio
 import json
 import os
@@ -13,6 +13,7 @@ from aiohttp import web
 
 from r1.audio import Models
 from r1.dashboard import Dashboard, fail
+from r1.moss_client import DEFAULT_MOSS_API_BASE, DEFAULT_MOSS_WS_BASE
 from r1.session import Runtime, Session
 from setup_r1 import PRIVATE, validate_address
 
@@ -54,6 +55,10 @@ def configured_runtime():
         _validate_endpoint(tts_url, schemes=("https",), name="R1_TTS_URL")
         if not tts_model:
             raise ValueError("Set R1_TTS_MODEL alongside R1_TTS_URL")
+    moss_ws = os.getenv("MOSS_WS_BASE", DEFAULT_MOSS_WS_BASE)
+    moss_api = os.getenv("MOSS_API_BASE", DEFAULT_MOSS_API_BASE)
+    _validate_endpoint(moss_ws, schemes=("wss",), name="MOSS_WS_BASE")
+    _validate_endpoint(moss_api, schemes=("https",), name="MOSS_API_BASE")
     return Runtime(
         Models(ROOT / "models"),
         library(ROOT / "music"),
@@ -65,10 +70,18 @@ def configured_runtime():
         tts_model=tts_model,
         tts_voice=os.getenv("R1_TTS_VOICE", "alloy"),
         tts_key=os.getenv("R1_TTS_KEY", ""),
+        moss_key=os.getenv("MOSS_API_KEY", ""),
+        moss_ws_base=moss_ws,
+        moss_api_base=moss_api,
+        default_engine=os.getenv("R1_DEFAULT_ENGINE", "traditional"),
     )
 
 
 async def _close_superseded(old: Session) -> None:
+    try:
+        await old.close_moss(reason="superseded")
+    except Exception:
+        pass
     try:
         await asyncio.wait_for(old.ws.close(code=4000, message=b"superseded"), timeout=0.5)
     except Exception:
@@ -133,6 +146,15 @@ def application(rt, admin, pair):
             return resp
 
     async def shutdown(app):
+        moss_closes = []
+        active_sessions = list(dashboard.sim_sessions.values())
+        if rt.device is not None:
+            active_sessions.append(rt.device)
+        for sess in active_sessions:
+            if sess.moss is not None:
+                moss_closes.append(asyncio.wait_for(sess.close_moss(reason="service_shutdown"), timeout=2.5))
+        if moss_closes:
+            await asyncio.gather(*moss_closes, return_exceptions=True)
         sockets = list(dashboard.simulators.values())
         if rt.device is not None:
             sockets.append(rt.device.ws)

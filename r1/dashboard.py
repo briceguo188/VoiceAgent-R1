@@ -1,6 +1,7 @@
 """Authenticated controls for a single speaker on a trusted LAN."""
 import asyncio
 import math
+import re
 import secrets
 import time
 from pathlib import Path
@@ -9,6 +10,8 @@ from urllib.parse import unquote
 from aiohttp import web
 
 from .audio import samples, waveform
+from .moss_bridge import VALID_SCENARIOS
+from .moss_client import BUILTIN_MOSS_VOICES, DEFAULT_MOSS_VOICE_ID, fetch_moss_voices
 from .session import Session
 
 ASSETS = Path(__file__).parent / "console"
@@ -20,6 +23,7 @@ VOICES = [{"id": "zh-CN-XiaoxiaoNeural", "name": "晓晓"},
           {"id": "zh-CN-YunxiNeural", "name": "云希"},
           {"id": "zh-CN-XiaoyiNeural", "name": "晓伊"}]
 RANGES = {"vad_threshold": (.1, .95), "vad_silence_s": (.2, 2.5), "speaker_threshold": (.1, .99)}
+_VOICE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
 
 def valid(key, value):
@@ -27,6 +31,12 @@ def valid(key, value):
         return type(value) is bool
     if key == "edge_voice":
         return value in [v["id"] for v in VOICES]
+    if key == "engine":
+        return value in ("traditional", "moss-live")
+    if key == "moss_voice_id":
+        return isinstance(value, str) and bool(_VOICE_ID_RE.fullmatch(value))
+    if key == "moss_scenario_preset":
+        return value in VALID_SCENARIOS
     if key in RANGES and type(value) in (int, float):
         low, high = RANGES[key]
         return low <= value <= high and math.isfinite(value)
@@ -44,6 +54,7 @@ class Dashboard:
         self.sessions = {}
         self.preview_lock = asyncio.Lock()
         self.simulators = {}
+        self.sim_sessions = {}
         self.started = time.monotonic()
 
     @staticmethod
@@ -64,7 +75,7 @@ class Dashboard:
             raise web.HTTPNotFound()
         return web.FileResponse(ASSETS / name, headers={
             "Content-Security-Policy": "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; media-src blob: 'self'; style-src 'self' 'unsafe-inline'",
-            "X-Content-Type-Options":"nosniff", "Referrer-Policy":"no-referrer", "Cache-Control":"no-cache",
+            "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer", "Cache-Control": "no-cache",
         })
 
     async def gate(self, request, handler):
@@ -116,16 +127,40 @@ class Dashboard:
         rt = self.runtime
         session = rt.device
         connected = bool(session and not session.ws.closed)
+        moss_voices = BUILTIN_MOSS_VOICES
         return web.json_response({
-            "config": rt.settings, "voices": {"edge_voice": VOICES},
-            "attached": connected, "speaking": bool(connected and session.play_id),
+            "config": rt.settings,
+            "voices": {"edge_voice": VOICES, "moss_voice_id": moss_voices},
+            "moss": {
+                "configured": rt.moss_ready,
+                "default_voice": DEFAULT_MOSS_VOICE_ID,
+                "voices": moss_voices,
+            },
+            "attached": connected,
+            "mic_mode": session.mic_mode if connected else "",
+            "speaking": bool(connected and (session.play_id or (session.moss and session.moss.has_inflight_activity()))),
             "listening": bool(connected and session.until > time.monotonic()),
             "uptime": int(time.monotonic() - self.started),
             "members": {name: len(vectors) for name, vectors in rt.models.members.items()},
-            "services": {"asr": rt.models.asr_ready, "vad": rt.models.vad_ready,
-                         "tts": rt.online_tts, "speaker": rt.models.speaker_ready,
-                         "chat": bool(rt.chat_url)},
+            "services": {
+                "asr": rt.models.asr_ready,
+                "vad": rt.models.vad_ready,
+                "tts": rt.tts_ready,
+                "tts_mode": "openai" if rt.tts_url else ("edge" if rt.online_tts else "off"),
+                "speaker": rt.models.speaker_ready,
+                "chat": bool(rt.chat_url),
+                "moss": rt.moss_ready,
+            },
             "tracks": len(rt.tracks),
+        })
+
+    async def moss_voices(self, request):
+        rt = self.runtime
+        voices = await fetch_moss_voices(rt.moss_key, rt.moss_api_base) if rt.moss_ready else BUILTIN_MOSS_VOICES
+        return web.json_response({
+            "configured": rt.moss_ready,
+            "default_voice": DEFAULT_MOSS_VOICE_ID,
+            "voices": voices,
         })
 
     async def settings(self, request):
@@ -134,7 +169,19 @@ class Dashboard:
             return fail("设置值无效")
         if changes.get("speaker_enabled") and not self.runtime.models.speaker_ready:
             return fail("请先配置声纹模型")
+        if changes.get("engine") == "moss-live" and not self.runtime.moss_ready:
+            return fail("请先在环境变量配置 MOSS_API_KEY")
+        prev_engine = self.runtime.settings.get("engine")
         self.runtime.settings.update(changes)
+        device = self.runtime.device
+        if device is not None and not device.ws.closed:
+            if "engine" in changes and changes["engine"] != prev_engine:
+                await device.apply_engine(changes["engine"])
+            elif device.moss is not None and ("moss_voice_id" in changes or "moss_scenario_preset" in changes):
+                await device.moss.update_options(
+                    voice_id=changes.get("moss_voice_id"),
+                    scenario_preset=changes.get("moss_scenario_preset"),
+                )
         return web.json_response(self.runtime.settings)
 
     async def enroll(self, request):
@@ -161,13 +208,12 @@ class Dashboard:
         data = await request.json()
         if not isinstance(data, dict) or set(data) - {"text"}:
             return fail("试听请求无效")
-        # The overview's quick preview deliberately submits an empty object.
         text = data.get("text", "你好，我是你的语音助手。今天有什么想聊的？")
         if not isinstance(text, str) or not text.strip() or len(text) > 200:
             return fail("请输入 1 到 200 字的试听文本")
         text = text.strip()
-        if not self.runtime.online_tts:
-            return fail("网关未开启在线语音合成", 409)
+        if not self.runtime.tts_ready:
+            return fail("网关未开启语音合成", 409)
         if self.preview_lock.locked():
             return fail("已有试听正在生成", 409)
         try:
@@ -206,17 +252,19 @@ class Dashboard:
             raise web.HTTPConflict(text="已有模拟器连接")
         ws = web.WebSocketResponse(protocols=("r1.console.v1",), heartbeat=20,
                                    max_msg_size=961024, compress=False)
+        sim = Session(ws, self.runtime, browser=True)
         self.simulators[sid] = ws
+        self.sim_sessions[sid] = sim
         try:
             await ws.prepare(request)
             try:
                 async with asyncio.timeout(max(0, self.sessions.get(sid, 0) - time.monotonic())):
-                    await Session(ws, self.runtime, browser=True).serve(
-                        lambda: self.sessions.get(sid, 0) > time.monotonic())
+                    await sim.serve(lambda: self.sessions.get(sid, 0) > time.monotonic())
             except TimeoutError:
                 await ws.close(code=1008)
         finally:
             self.simulators.pop(sid, None)
+            self.sim_sessions.pop(sid, None)
         return ws
 
     def mount(self, app):
@@ -225,3 +273,4 @@ class Dashboard:
         for path in ("login", "logout", "settings", "preview", "enroll", "control", "state", "simulator"):
             method = "GET" if path in ("state", "simulator") else "POST"
             app.router.add_route(method, "/console/api/" + path, getattr(self, path), name="console_" + path)
+        app.router.add_get("/console/api/moss/voices", self.moss_voices, name="console_moss_voices")

@@ -1,4 +1,4 @@
-"""Shared R1 and simulator protocol (Traditional streaming pipeline)."""
+"""Shared R1 and simulator protocol supporting dual engines: Traditional SSE and MOSS-Live-1.1."""
 import asyncio
 import json
 import re
@@ -9,6 +9,8 @@ import numpy as np
 from aiohttp import ClientSession, ClientTimeout, WSMsgType
 
 from .audio import samples
+from .moss_bridge import MossBridge, VALID_SCENARIOS
+from .moss_client import DEFAULT_MOSS_API_BASE, DEFAULT_MOSS_VOICE_ID, DEFAULT_MOSS_WS_BASE
 from .tts import pop_ready_clause, synthesize_edge_pcm, synthesize_openai_pcm
 
 _VOLUME_ABS_RE = re.compile(r"音量(?:调到|设置为|调至)?\s*(100|\d{1,2})%?[。！]?")
@@ -35,6 +37,10 @@ class Runtime:
         tts_model="",
         tts_voice="alloy",
         tts_key="",
+        moss_key="",
+        moss_ws_base=DEFAULT_MOSS_WS_BASE,
+        moss_api_base=DEFAULT_MOSS_API_BASE,
+        default_engine="traditional",
     ):
         self.models = models
         self.tracks = tracks
@@ -44,18 +50,29 @@ class Runtime:
         self.tts_model = tts_model
         self.tts_voice = tts_voice
         self.tts_key = tts_key
+        self.moss_key = (moss_key or "").strip()
+        self.moss_ws_base = (moss_ws_base or DEFAULT_MOSS_WS_BASE).rstrip("/")
+        self.moss_api_base = (moss_api_base or DEFAULT_MOSS_API_BASE).rstrip("/")
         self.device = None
+        initial_engine = "moss-live" if (default_engine == "moss-live" and self.moss_key) else "traditional"
         self.settings = {
+            "engine": initial_engine,
             "speaker_enabled": False,
             "speaker_threshold": 0.58,
             "vad_threshold": 0.5,
             "vad_silence_s": 0.55,
             "edge_voice": "zh-CN-XiaoxiaoNeural",
+            "moss_voice_id": DEFAULT_MOSS_VOICE_ID,
+            "moss_scenario_preset": "normal",
         }
 
     @property
     def tts_ready(self) -> bool:
         return bool(self.online_tts or self.tts_url)
+
+    @property
+    def moss_ready(self) -> bool:
+        return bool(self.moss_key)
 
     async def speak(self, text: str) -> bytes:
         snippet = (text or "")[:500]
@@ -135,15 +152,96 @@ class Session:
         self.mic_mode = ""
         self.array_gain = 4.0
         self._superseded = False
+        self._sleep_pending = False
+        self._moss_boot_failed = False
+        self.engine = "traditional" if browser else self._desired_device_engine()
+        self.moss: MossBridge | None = None
+        self._moss_session_id: str = ""
+        self._moss_session_ts: float = 0.0
+
+    def _desired_device_engine(self) -> str:
+        want = self.rt.settings.get("engine", "traditional")
+        return "moss-live" if (want == "moss-live" and self.rt.moss_ready) else "traditional"
 
     async def emit(self, kind, **data):
         await self.ws.send_json({"type": kind, **data})
+
+    async def close_moss(self, reason: str = "close") -> dict:
+        m = self.moss
+        if m is None:
+            return {}
+        self.moss = None
+        if m.session_id:
+            self._moss_session_id = m.session_id
+            self._moss_session_ts = time.monotonic()
+        return await m.close(reason=reason)
+
+    async def apply_engine(self, engine: str) -> None:
+        """Hot-switch a connected physical R1 between Traditional and MOSS Live."""
+        if self.browser:
+            return
+        want_moss = (engine == "moss-live" and self.rt.moss_ready)
+        self.engine = "moss-live" if want_moss else "traditional"
+        if not self.ws.closed:
+            await self.emit("duplex", enabled=want_moss)
+        if not want_moss:
+            await self.close_moss(reason="engine_switched_traditional")
+            if not self.ws.closed:
+                await self.emit("speech.cancel")
+        else:
+            self._moss_boot_failed = False
+            await self.cancel(reason="engine_switched_moss")
+            if self.until > time.monotonic():
+                self._start_device_moss()
+
+    def _start_device_moss(self) -> None:
+        if self.browser or not self.rt.moss_ready:
+            return
+        alive = (
+            self.moss is not None
+            and (self.moss.starting or (self.moss.started and self.moss.client and self.moss.client.connected))
+        )
+        if alive:
+            return
+        resume_id = self._moss_session_id if (time.monotonic() - self._moss_session_ts) < 1800 else None
+        bridge = MossBridge(self, self.rt, resume_session_id=resume_id)
+        self.moss = bridge
+
+        async def _boot(b: MossBridge):
+            try:
+                info = await b.start()
+                if self.moss is not b:
+                    await b.close(reason="stale_boot")
+                    return
+                if info.get("session_id"):
+                    self._moss_session_id = str(info["session_id"])
+                    self._moss_session_ts = time.monotonic()
+            except Exception:
+                if self.moss is b:
+                    self.moss = None
+                    self._moss_boot_failed = True
+                    self.until = 0
+                    if not self.ws.closed:
+                        await self.emit("error")
+
+        asyncio.create_task(_boot(bridge))
+
+    def _finish_deferred_sleep(self) -> None:
+        if not self._sleep_pending:
+            return
+        self._sleep_pending = False
+        self.until = 0
+        self.vad = None
+        if self.moss is not None and not self.browser:
+            asyncio.create_task(self.close_moss(reason="sleep"))
 
     async def cancel(self, reason=""):
         if self.task:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
             self.task = None
+        if self.moss is not None and self.moss.started:
+            await self.moss.interrupt(reason=reason or "interrupted")
         if self.play_id and not self.ws.closed:
             extra = {"reason": reason} if reason else {}
             await self.emit("speech.cancel", **extra)
@@ -298,6 +396,19 @@ class Session:
         return (block.astype(np.float32) * self.array_gain).astype("<i2").tobytes()
 
     async def frame(self, data):
+        if self.browser and data.startswith(b"PCM1"):
+            if self.moss is not None and (self.moss.started or self.moss.starting):
+                await self.moss.handle_pcm_frame(data[4:])
+            return
+
+        if not self.browser and self.engine == "moss-live":
+            if time.monotonic() < self.until and 0 < len(data) <= 8192 and not len(data) % 2:
+                if self.moss is None and not self._moss_boot_failed:
+                    self._start_device_moss()
+                if self.moss is not None:
+                    await self.moss.handle_pcm_frame(self._normalize_array_pcm(data))
+            return
+
         models = self.rt.models
         if self.busy():
             return
@@ -333,22 +444,92 @@ class Session:
             mode = str(cmd.get("mode") or "")
             if mode in ("4mic-aec", "sw-aec", "waiting"):
                 self.mic_mode = mode
-        elif kind == "playback.ended" and self.play_id and cmd.get("play_id") == self.play_id:
-            self.play_id = None
-            if self.until:
-                self.until = time.monotonic() + 18
+        elif kind == "playback.ended":
+            pid = str(cmd.get("play_id") or "")
+            if self.moss is not None and self.moss.owns_play_id(pid):
+                await self.moss.handle_client_playback_ended(pid)
+                if not self.browser and self.until and not self._sleep_pending:
+                    self.until = time.monotonic() + 18
+            elif self.play_id and pid == self.play_id:
+                self.play_id = None
+                if self.until:
+                    self.until = time.monotonic() + 18
         elif not self.browser and kind == "wake":
-            await self.cancel(reason="wake")
-            self.messages.clear()
-            self.until = time.monotonic() + 18
-            await self.emit("awake")
+            self._sleep_pending = False
+            self._moss_boot_failed = False
+            want_engine = self._desired_device_engine()
+            if want_engine != self.engine:
+                self.engine = want_engine
+                await self.emit("duplex", enabled=(want_engine == "moss-live"))
+            if want_engine == "moss-live":
+                self.until = time.monotonic() + 30
+                if self.moss is not None and (self.moss.starting or self.moss.started):
+                    if self.moss.started:
+                        await self.moss.interrupt("wake")
+                else:
+                    self._start_device_moss()
+                await self.emit("awake")
+            else:
+                await self.close_moss(reason="engine_traditional")
+                await self.cancel(reason="wake")
+                self.messages.clear()
+                self.until = time.monotonic() + 18
+                await self.emit("awake")
         elif not self.browser and kind == "sleep":
+            if self.moss is not None and self.moss.has_inflight_activity():
+                self._sleep_pending = True
+                self.until = max(self.until, time.monotonic() + 30)
+                return
+            self._sleep_pending = False
+            await self.close_moss(reason="sleep")
             await self.cancel()
             self.messages.clear()
             self.until = 0
             self.vad = None
-        elif self.browser and kind == "stop":
+        elif self.browser and kind == "moss.start":
+            if not self.rt.moss_ready:
+                await self.emit("error", message="网关未配置 MOSS_API_KEY，无法启用 MOSS Live。")
+                return
             await self.cancel()
+            await self.close_moss(reason="restart")
+            self.engine = "moss-live"
+            voice_id = str(cmd.get("voice_id") or "").strip() or None
+            scenario = str(cmd.get("scenario_preset") or "").strip() or None
+            if scenario not in VALID_SCENARIOS:
+                scenario = None
+            self.moss = MossBridge(self, self.rt, voice_id=voice_id, scenario_preset=scenario)
+            try:
+                await self.moss.start()
+            except Exception as exc:
+                self.moss = None
+                self.engine = "traditional"
+                await self.emit("error", message=f"MOSS Live 启动失败：{exc}")
+        elif self.browser and kind == "moss.stop":
+            usage = await self.close_moss(reason="user_stop")
+            self.engine = "traditional"
+            await self.emit("moss.usage", usage=usage, stopped=True)
+        elif self.browser and kind == "moss.config":
+            if self.moss is not None:
+                changed = await self.moss.update_options(
+                    voice_id=str(cmd.get("voice_id") or "").strip() or None,
+                    scenario_preset=str(cmd.get("scenario_preset") or "").strip() or None,
+                )
+                if changed:
+                    await self.emit("moss.state", state="configured", **changed)
+        elif self.browser and kind == "moss.text":
+            text = str(cmd.get("text") or "").strip()
+            if not 1 <= len(text) <= 500:
+                await self.emit("notice", message="请输入 1 到 500 字内容")
+                return
+            if self.moss is None or not self.moss.started:
+                await self.emit("notice", message="请先连接 MOSS Live 实时引擎")
+                return
+            await self.moss.send_text(text)
+        elif self.browser and kind == "stop":
+            if self.moss is not None and self.moss.started:
+                await self.moss.interrupt("user_stop")
+            else:
+                await self.cancel()
             await self.emit("turn.idle")
         elif self.browser and kind == "submit":
             text = cmd.get("text")
@@ -359,7 +540,8 @@ class Session:
             self.task = asyncio.create_task(self.run_turn(self.respond, text.strip()))
 
     async def serve(self, authorized=lambda: True):
-        await self.emit("session.ready", rate=24000, kws=self.rt.models.kws_ready, duplex=False)
+        duplex = (not self.browser and self.engine == "moss-live")
+        await self.emit("session.ready", rate=24000, kws=self.rt.models.kws_ready, duplex=duplex)
         try:
             async for msg in self.ws:
                 if not authorized():
@@ -373,4 +555,5 @@ class Session:
                 except Exception:
                     await self.emit("error", message="请检查音频格式和模型配置。")
         finally:
+            await self.close_moss(reason="disconnect")
             await self.cancel()
