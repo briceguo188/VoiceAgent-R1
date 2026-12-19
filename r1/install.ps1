@@ -1,31 +1,87 @@
 # Use only with an already authorized device on a trusted connection.
-param([Parameter(Mandatory = $true)][ValidatePattern('^[a-zA-Z0-9.:-]+$')][string]$Serial)
+param(
+    [Parameter(Mandatory = $true)][ValidatePattern('^[a-zA-Z0-9.:-]+$')][string]$Serial,
+    [switch]$PairOnly
+)
 $ErrorActionPreference = 'Stop'
 if ($PSVersionTable.PSVersion -lt '7.3') { throw 'Use PowerShell 7.3+' }
 $PSNativeCommandUseErrorActionPreference = $true
 $apk = Join-Path $PSScriptRoot 'build/VoiceAgent-R1.apk'
 $pair = Join-Path $PSScriptRoot '../private/pair'
-$dir = '/sdcard/Android/data/local.voice.r1/files'
+$pkg = 'local.voice.r1'
+$component = "$pkg/.Speaker"
 if (!(Test-Path $apk) -or !(Test-Path $pair)) { throw 'Initialize and build before installing' }
-if ((adb -s $Serial get-state) -ne 'device') { throw 'Expected a connected, authorized device' }
-adb -s $Serial install -r $apk
-adb -s $Serial shell am force-stop local.voice.r1
-adb -s $Serial shell mkdir -p $dir
+if ((adb -s $Serial get-state).Trim() -ne 'device') { throw 'Expected a connected, authorized device' }
+$api = [int]((adb -s $Serial shell getprop ro.build.version.sdk) -join '').Trim()
+$abi = ((adb -s $Serial shell getprop ro.product.cpu.abilist) -join '').Trim()
+if ($api -lt 22 -or $abi -notmatch 'armeabi-v7a') { throw "Incompatible Android API/ABI ($api $abi)" }
+
+if (!$PairOnly) {
+    adb -s $Serial install -r $apk
+}
+
+# Verify the installed APK bytes match the local build before sending pairing credentials.
+$info = (adb -s $Serial shell dumpsys package $pkg) -join "`n"
+if ($info -notmatch 'installed=true' -or $info -notmatch 'codePath=(/data/app/local\.voice\.r1-\d+)\s') {
+    throw 'Installed VoiceAgent R1 package not found on device'
+}
+$remoteApk = $Matches[1] + '/base.apk'
+$verified = [IO.Path]::GetTempFileName()
 try {
-    adb -s $Serial push $pair "$dir/pair"
-    $start = adb -s $Serial shell am startservice -n local.voice.r1/.Speaker
-    if ($start -match 'Error|Exception') { throw 'R1 service start failed' }
-    foreach ($i in 1..20) {
-        Start-Sleep -Milliseconds 500
-        if ((adb -s $Serial shell "if [ -f $dir/pair ]; then echo waiting; else echo consumed; fi") -match 'consumed') {
-            Write-Output 'Pair file consumed. Check the console for connection status.'
-            return
-        }
+    adb -s $Serial pull $remoteApk $verified | Out-Null
+    if ((Get-FileHash $verified).Hash -ne (Get-FileHash $apk).Hash) {
+        throw 'Installed APK does not match local build'
     }
-    throw 'Pair file was not consumed. Check Android permissions and storage.'
 } finally {
-    adb -s $Serial shell rm -f "$dir/pair"
-    if ((adb -s $Serial shell "if [ -e $dir/pair ]; then echo leaked; else echo clean; fi") -notmatch '^clean') {
-        throw 'Could not verify pair cleanup; check storage and rotate device token'
+    Remove-Item -LiteralPath $verified -ErrorAction SilentlyContinue
+}
+
+# Ephemeral RSA-OAEP handshake keeps the pairing token off shared external storage.
+$nonce = [guid]::NewGuid().ToString('N')
+adb -s $Serial shell am startservice -n $component --es pair_begin $nonce | Out-Null
+$pub = $null
+$service = ''
+foreach ($attempt in 1..12) {
+    Start-Sleep -Milliseconds 800
+    $service = (adb -s $Serial shell dumpsys activity service $component) -join "`n"
+    if ($service -match "R1PAIR $nonce ([a-zA-Z0-9+/=]+)") {
+        $pub = [Convert]::FromBase64String($Matches[1])
+        break
     }
+    if ($service -match 'R1STATE ') { break }
+}
+if ($pub) {
+    $rsa = [Security.Cryptography.RSA]::Create()
+    $data = $null
+    try {
+        $n = 0
+        $rsa.ImportSubjectPublicKeyInfo($pub, [ref]$n)
+        if ($n -ne $pub.Length -or $rsa.KeySize -ne 2048) { throw 'Invalid ephemeral public key' }
+        $data = [Text.Encoding]::ASCII.GetBytes($nonce + ':' + [IO.File]::ReadAllText($pair).Trim())
+        if ($data.Length -ne 97) { throw 'Unexpected pairing token format' }
+        $cipher = [Convert]::ToBase64String($rsa.Encrypt($data, [Security.Cryptography.RSAEncryptionPadding]::OaepSHA1))
+        $response = adb -s $Serial shell am startservice -n $component --es pair_cipher $cipher
+        if ($response -match 'Error:|Exception') { throw 'Device rejected encrypted pairing' }
+    } finally {
+        if ($data) { [Array]::Clear($data, 0, $data.Length) }
+        $rsa.Dispose()
+        $cipher = $response = $null
+    }
+} elseif ($service -notmatch 'R1STATE ') {
+    throw 'Did not receive ephemeral pairing key from device service'
+}
+
+$state = ''
+foreach ($attempt in 1..12) {
+    Start-Sleep -Seconds 2
+    $state = (adb -s $Serial shell dumpsys activity service $component) -join "`n"
+    if ($state -match 'R1STATE connected=true listening=true') {
+        Write-Output 'Paired: gateway connected and microphone ready.'
+        return
+    }
+}
+if ($state -match 'R1STATE connected=true') {
+    throw 'Gateway connected, microphone not ready yet.'
+} else {
+    throw 'Gateway connection not confirmed; check VoiceR1 logcat.'
 }

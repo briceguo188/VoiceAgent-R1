@@ -6,6 +6,7 @@
 !*.java
 !*.md
 !*.ps1
+!*.sh
 !*.css
 !*.html
 !*.svg

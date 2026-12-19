@@ -1,2 +1,4 @@
 n ǐ h ǎo x iǎo zh ì @你好小智
+n ǐ h ǎo x iǎo zh ī :1.4 #0.24 @你好小智
 x iǎo zh ì x iǎo zh ì @小智小智
+x iǎo zh ī x iǎo zh ī :1.4 #0.24 @小智小智

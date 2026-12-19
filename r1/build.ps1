@@ -30,10 +30,16 @@ tar.exe -xf sherpa-onnx-1.12.23.aar
 tar.exe -xf "$model.tar.bz2"
 foreach($m in 'encoder','decoder','joiner') { Copy-Item "$model/$m-epoch-12-avg-2-chunk-16-left-64.int8.onnx" "../assets/$m.onnx" }
 Copy-Item "$model/tokens.txt",../../keywords.txt,../../../private/gateway.pem,../../../private/host.txt ../assets
+if (Test-Path ../../../models/silero_vad.onnx) {
+    Copy-Item ../../../models/silero_vad.onnx ../assets/silero_vad.onnx
+    Write-Output 'Bundled optional silero_vad.onnx for VAD-gated wake detection.'
+} else {
+    Write-Output 'Note: models/silero_vad.onnx not found; APK will use always-on KWS.'
+}
 Copy-Item jni/armeabi-v7a/libonnxruntime.so,jni/armeabi-v7a/libsherpa-onnx-jni.so ../lib/armeabi-v7a
 $jars = (Get-Item classes.jar,kotlin-stdlib-1.9.24.jar,okhttp-3.12.13.jar,okio-1.17.5.jar).FullName
 Set-Location ..
-& "$jdk/javac.exe" -encoding UTF-8 -source 8 -target 8 -bootclasspath "$tools/core-lambda-stubs.jar;$android" -classpath ($jars -join ';') -d classes ../Boot.java ../Speaker.java
+& "$jdk/javac.exe" -encoding UTF-8 -source 8 -target 8 -bootclasspath "$tools/core-lambda-stubs.jar;$android" -classpath ($jars -join ';') -d classes ../Boot.java ../Speaker.java ../RefEcho.java ../ArrayRecorder.java ../Uni4micHalJNI.java
 & "$jdk/jar.exe" cf client.jar -C classes .
 & "$tools/d8.bat" --release --min-api 22 --lib $android --output . client.jar @jars
 & "$tools/aapt.exe" package -f -M ../AndroidManifest.xml -I $android -A assets -F base.apk
