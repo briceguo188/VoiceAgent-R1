@@ -1,58 +1,58 @@
-# 接入实体斐讯 R1
+# 接入实体斐讯 R1（v2.0 客户端）
 
-这是一套 **Android 客户端 + 局域网网关**，不是刷机工具。客户端针对 Android 5.1（API 22）及 armeabi-v7a 构建。不同固件对麦克风、后台服务、开机启动和应用安装的限制不同。仅操作自己拥有且已经允许安装应用、已授权 ADB 的设备。项目不提供获取调试权限或绕过厂商限制的方法。
+这是一套 **Android 客户端 + 局域网网关**，不是刷机工具。客户端针对 Android 5.1（API 22）及 `armeabi-v7a` 构建。仅操作自己拥有且已允许安装应用、已授权 ADB 的设备。
 
 ## 1. 在网关上创建独立身份
-
-选择一台持续在线的电脑或 NAS，分配稳定的私有 IPv4 地址。按 [README](../README.md) 创建虚拟环境并安装依赖，将首次初始化命令换成：
 
 ```sh
 python setup_r1.py --bind <网关的私有IPv4>
 python r1_server.py
 ```
 
-把尖括号和内容替换为实际地址，**不是音箱 IP**。服务器只绑定该地址，HTTPS 和 WSS 共用 8443 端口。仅允许音箱和控制电脑访问。确认网关、浏览器和音箱日期正确，核对自签名证书指纹后打开初始化输出的地址。
-
-- 如果已做过回环演示，请新建一份干净的源码副本用于局域网部署。不要覆盖已有密钥。
-- 先配置 SenseVoice、Silero VAD。如需播报，须在网关上显式开启 Edge TTS。没有聊天接口时回复为回声；没有 TTS 时只能测试控制和文字，音箱不会朗读。配置见 [README](../README.md)。
-- `private/` 存有网关私钥、设备密钥、管理员密钥，构建后还有签名材料。限制为运行账户可读，Windows 请检查目录 ACL。不要打包、上传、同步到共享目录或附在 issue 中。
+把尖括号替换为网关电脑或 NAS 的私有 IPv4（不是音箱 IP）。HTTPS 与 WSS 共用 `8443` 端口。若需使用 **MOSS Live 1.1 全双工模式**，在启动进程中设置 `MOSS_API_KEY`；控制台与模拟器均可在「传统串联」和「MOSS Live 全双工」之间热切换。
 
 ## 2. 在 Windows 构建自己的 APK
 
-需要 PowerShell 7.3+、JDK 17、Android SDK Platform 36、Build Tools 36.1.0、Platform Tools，以及可用的 `curl.exe` 和 `tar.exe`。设置 `JAVA_HOME`、`ANDROID_HOME` 并把 `adb` 加入 PATH。
+需要 PowerShell 7.3+、JDK 17、Android SDK Platform 36、Build Tools 36.1.0、Platform Tools，以及可用的 `curl.exe` / `tar.exe`。
 
-若使用不同的构建电脑，在同一版本的源码根目录手工创建受保护的 `private/`，从网关安全复制 **仅** `gateway.pem` 与 `host.txt`。构建不需要服务端私钥、管理员密钥或设备密钥。
+如构建机与网关不同，手工在 `private/` 放入**仅** `gateway.pem` 与 `host.txt`（不要复制 `admin`、`pair` 或 `gateway.key`）。如需启用端侧 Silero VAD 门控唤醒（大幅降低待机 CPU 占用并防止误唤醒），可先将 `silero_vad.onnx` 放到 `models/silero_vad.onnx`，构建脚本会自动打包进 APK；缺失时自动退回常开 KWS 模式。
 
 ```powershell
 ./r1/build.ps1
 ```
 
-脚本从 Maven Central 和 sherpa-onnx 的 GitHub Releases 下载依赖与唤醒模型，逐个比对 SHA-256，然后编译、打包并验证签名。结果在 `r1/build/VoiceAgent-R1.apk`。如已有构建目录，先将整个目录移出工作树，再重新构建。保留 `private/r1.p12` 和 `private/sign.txt`，以便以后用同一签名升级。不要复用或分发别人的签名与 APK。
+产物在 `r1/build/VoiceAgent-R1.apk`。请保留 `private/r1.p12` 和 `private/sign.txt` 以便后续同签名升级，不要公开发布包含你私人地址和证书的 APK。
 
-APK 内有网关地址、公钥证书、唤醒词和模型，不含令牌。不要公开发布自用 APK。如果还要在浏览器做手动唤醒测试，从构建电脑的 `r1/build/assets/` **只复制** `encoder.onnx`、`decoder.onnx`、`joiner.onnx`、`tokens.txt`、`keywords.txt` 到网关的 `models/kws/`，再重启网关。
+## 3. 经已授权 ADB 加密配对（RSA-OAEP）
 
-## 3. 经已授权的 ADB 配对
-
-**安全边界：** 旧 Android 上的临时外部存储并不私密。只在可信、没有不受信任应用的设备上配对，优先使用可信的有线调试连接；网络调试应仅限隔离的可信网络。不能保证这些条件时，请停在浏览器模拟器。不要在公共网络上配对。
-
-1. 检查 `adb devices`，确认目标设备状态是 `device`。若原有同包名 `local.voice.r1` 的应用，先核对来源与签名；不同签名不能覆盖，不要为安装而盲目卸载或清数据。
-2. 构建机和网关不同时，在安装前通过可信通道临时将网关的 `private/pair` 放到构建机同名位置。不要复制 `private/admin` 或 `gateway.key`。
-3. 替换设备序列号，执行：
+v2.0 默认使用一次性 2048 位 RSA-OAEP 加密交换设备令牌，不会把明文令牌写入 `/sdcard`：
 
 ```powershell
 ./r1/install.ps1 -Serial '<adb devices 中确认的序列号>'
 ```
 
-脚本只对指定设备安装 APK、停启此应用并推送配对文件。应用读取后先删除外部临时文件，再写入应用私有存储；脚本会尝试清理残留并验证。安装完成后移除额外的临时副本，关闭调试权限。配对被中断、文件残留或怀疑泄漏时，停止网关并更换设备令牌后再继续。
+脚本会先核验音箱已安装 APK 的 SHA-256 与本地构建一致，再完成加密配对并轮询 `dumpsys activity service local.voice.r1/.Speaker` 直到看到 `R1STATE connected=true listening=true`。若仅重做配对，可加 `-PairOnly`。
 
-4. 在控制台确认音箱已连接，先设较低音量，再说「你好小智」。听到提示音后说话。R1 在唤醒后的约 16 秒监听窗口内上送 16 kHz 单声道 PCM；回复以 24 kHz 单声道 PCM 播放。重新唤醒可以打断，超时回到本机唤醒检测。系统若限制应用使用麦克风，请检查系统权限，而不是关闭全局安全保护。
+## 4. 可选：启用硬件 4 麦 AEC 与全双工抢话打断
 
-## 本地音乐
+R1 v2.0 客户端内建两种拾音模式并支持自动切换：
 
-把有权使用的 **44.1 kHz、双声道、16 位 PCM WAV** 放到网关根目录下的 `music/`，然后重启。按文件名顺序最多加载 100 首。控制台的「从头播放」会发送曲目列表到实体 R1，再用暂停、继续、下一首、停止控制。只支持本地 WAV，不抓取第三方音乐。播放中唤醒会临时让出音频。
+- **软件 AEC（`sw-aec`，默认开箱即用）**：使用标准 `AudioRecord` + `RefEcho.java` 参考回声消除，兼容传统串联模式及本地音乐唤醒。
+- **硬件 4 麦阵列 AEC（`4mic-aec`，可选）**：配合原厂阵列库使用，支持播放音乐时 **18% 平滑 Ducking**、10 秒免唤醒追问窗，以及 **MOSS Live 1.1 全双工原生边说边听抢话打断**。
 
-## 更换凭据与证书
+当音箱处于 `mic=sw-aec` 时，可通过附带的辅助脚本拉起 `ArrayRecorder`：
 
-- **设备令牌**：停止网关，用系统密码工具生成新的 32 字节随机值，编码为 64 位小写十六进制写入 `private/pair`，不得与管理员令牌相同。重启后重新配对。管理员令牌同理替换 `private/admin` 并重启以废止旧会话。
-- **证书或 IP**：证书有效期一年。更换地址或到期前，在新的受保护副本重新初始化。保留本机签名文件，使用新公钥证书和地址重建并安装客户端，再核验指纹并重新配对。不要移植旧网关私钥或禁用校验。
-- **无音频**：先用模拟器确认文字回声、录音转写、音色试听分别正常，再检查设备状态与系统音量。模型状态表示文件已配置，不代表权重兼容或外部服务一定可用。
+```sh
+./r1/array-start.sh <adb-serial-or-ip:port>
+```
+
+（若 `adb` 不在 `PATH` 中，可设置 `ADB=/path/to/adb`。）拉起后可通过 `dumpsys activity service local.voice.r1/.Speaker` 确认 `mic=4mic-aec duplex=true`。
+
+## 5. 本地音乐
+
+将有权使用的 **44.1 kHz、双声道、16 位 PCM WAV** 放入网关 `music/` 目录并重启，最多加载 100 首。支持控制台按钮、传统模式语音指令以及 MOSS Live 的 `r1_music` 工具控制。暂停超过 15 秒会主动释放连接但保留当前曲目索引，继续播放时自动恢复。
+
+## 6. 更换凭据与排查
+
+- **更换令牌**：停止网关，替换 `private/pair` 或 `private/admin` 为新的 64 位小写随机十六进制（两者不可相同），重启网关并重新配对。
+- **重连退避**：被新连接接管（WebSocket close code `4000`）时，客户端按 4s → 8s → … → 60s 指数退避重连，避免多实例抢麦风暴。

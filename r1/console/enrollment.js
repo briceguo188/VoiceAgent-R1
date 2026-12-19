@@ -114,7 +114,73 @@ window.R1Mic=(()=>{
     }
     return {start,stop,cancel}
   }
-  return {create}
+  function createLive({onFrame,onError}) {
+    let s=null
+    function stop() {
+      if(!s) return
+      const cur=s; s=null
+      cur.node?.port.close()
+      cur.node?.disconnect()
+      cur.stream?.getTracks().forEach(t=>t.stop())
+      if(cur.ctx && cur.ctx.state!=='closed') cur.ctx.close().catch(()=>{})
+      window.removeEventListener('pagehide',stop)
+    }
+    async function start() {
+      stop()
+      if(!window.isSecureContext||!navigator.mediaDevices?.getUserMedia||!window.AudioWorkletNode) {
+        onError('请通过 HTTPS 地址打开控制台，再启用实时麦克风')
+        return false
+      }
+      const cur=s={carry:new Float32Array(0),outBuf:new Int16Array(640),outPos:0}
+      window.addEventListener('pagehide',stop)
+      try {
+        cur.ctx=new AudioContext()
+        const ready=Promise.all([cur.ctx.resume(),cur.ctx.audioWorklet.addModule('/console/mic-worklet.js')])
+        ready.catch(()=>{})
+        cur.stream=await navigator.mediaDevices.getUserMedia({
+          audio:{channelCount:1,echoCancellation:true,noiseSuppression:true,autoGainControl:true}
+        })
+        if(s!==cur) { cur.stream.getTracks().forEach(t=>t.stop()); return false }
+        cur.stream.getAudioTracks()[0].onended=()=>{ if(s===cur){stop();onError('实时麦克风已断开')} }
+        await ready
+        if(s!==cur) return false
+        const inRate=cur.ctx.sampleRate, step=inRate/16000
+        let frac=0
+        cur.node=new AudioWorkletNode(cur.ctx,'r1-capture',{channelCount:1,channelCountMode:'explicit'})
+        cur.node.onprocessorerror=()=>{ if(s===cur){stop();onError('实时麦克风采集异常')} }
+        cur.node.port.onmessage=({data})=>{
+          if(s!==cur||!data||!data.length) return
+          const prev=cur.carry, joined=new Float32Array(prev.length+data.length)
+          joined.set(prev,0); joined.set(data,prev.length)
+          let idx=frac
+          while(idx+1<joined.length) {
+            const i0=idx|0, t=idx-i0
+            const sample=joined[i0]*(1-t)+joined[i0+1]*t
+            cur.outBuf[cur.outPos++]=Math.max(-32768,Math.min(32767,Math.round(sample*32768)))
+            if(cur.outPos===cur.outBuf.length) {
+              const frame=new Uint8Array(4+cur.outBuf.byteLength)
+              frame[0]=80;frame[1]=67;frame[2]=77;frame[3]=49 // "PCM1"
+              frame.set(new Uint8Array(cur.outBuf.buffer),4)
+              onFrame(frame,data)
+              cur.outPos=0
+            }
+            idx+=step
+          }
+          const keep=Math.floor(idx)
+          cur.carry=joined.subarray(keep)
+          frac=idx-keep
+        }
+        cur.ctx.createMediaStreamSource(cur.stream).connect(cur.node).connect(cur.ctx.destination)
+        return true
+      } catch(e) {
+        stop()
+        onError(({NotAllowedError:'请在浏览器网站设置中允许麦克风权限',NotFoundError:'没有找到麦克风',NotReadableError:'麦克风被其他程序占用'})[e.name]||'无法启动实时麦克风')
+        return false
+      }
+    }
+    return {start,stop,get active(){return !!s}}
+  }
+  return {create,createLive}
 })()
 
 function openEnrollment() {

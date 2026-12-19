@@ -110,13 +110,28 @@ function art() {
 function voiceName() {
   return snapshot.voices.edge_voice.find(v=>v.id===snapshot.config.edge_voice)?.name || '未选择'
 }
+function ttsLabel() {
+  const m=snapshot.services.tts_mode
+  if(m==='openai') return 'OpenAI 兼容 TTS'
+  if(m==='edge') return 'Edge TTS'
+  return '已关闭'
+}
+function engineSwitcher() {
+  const cur=snapshot.config.engine||'traditional'
+  const ready=!!snapshot.services.moss
+  return `<div class="engine-switch" role="group" aria-label="前台语音引擎">
+    <button type="button" class="${cur==='traditional'?'primary':'soft'}" aria-pressed="${cur==='traditional'}" data-do="engine" data-engine="traditional">传统串联</button>
+    <button type="button" class="${cur==='moss-live'?'primary':'soft'}" aria-pressed="${cur==='moss-live'}" data-do="engine" data-engine="moss-live" ${ready?'':'disabled title="请先配置 MOSS_API_KEY"'}>MOSS Live 全双工</button>
+  </div>`
+}
 function serviceRows() {
   const s=snapshot.services
   return [
     ['mic','blue','语音识别','SenseVoice',badge(s.asr,'已配置','未配置')],
-    ['audio-lines','purple','语音合成','Edge TTS',badge(s.tts,'已启用','已关闭')],
+    ['audio-lines','purple','语音合成',ttsLabel(),badge(s.tts,'已启用','已关闭')],
+    ['sparkles','orange','全双工实时','MOSS Live 1.1',badge(s.moss,'已配置','未配置')],
     ['fingerprint','green','声纹识别','3D-Speaker',badge(s.speaker,'已配置','未配置')],
-    ['brain-circuit','orange','对话','Chat API',badge(s.chat,'已配置','本地模式')]
+    ['brain-circuit','blue','对话接口','Chat SSE',badge(s.chat,'已配置','本地模式')]
   ].map(([id,color,title,value,status])=>`<div class="service">${tile(id,color)}<strong>${title}</strong><span>${value}</span>${status}</div>`).join('')
 }
 function previewBox() {
@@ -139,7 +154,7 @@ function overview() {
   return `<div class="lead">
     <section class="hero art card hero-3d">
       ${R1Studio.stage('拖动旋转斐讯 R1，滑动顶环调节浏览器试听音量，按中心键进入模拟器。')}
-      <div class="intro"><span class="chip">${icon(attached?'wifi':'wifi-off')}${attached?(speaking?'正在说话':listening?'正在聆听':'音箱已连接'):'音箱未连接'}</span>
+      <div class="intro"><span class="chip">${icon(attached?'wifi':'wifi-off')}${attached?(speaking?'正在说话':listening?'正在聆听':'音箱已连接')+(snapshot.mic_mode?' · '+esc(snapshot.mic_mode):''):'音箱未连接'}</span>
       <h2>斐讯 R1</h2><p>${icon('mic')}你好小智<span>·</span>小智小智</p></div>
       ${R1Studio.controls('浏览器音量')}
       <div class="actions"><button class="primary" data-do="${attached?'volume':'guide'}">${icon(attached?'volume-2':'plug-zap')}${attached?'设置音量':'连接指南'}</button>
@@ -149,14 +164,13 @@ function overview() {
     <section class="card services">${heading('服务状态','services')}<div id="services">${serviceRows()}</div></section>
   </div>
   <div class="trio">
-    <section class="card">${heading('声音预览','voice')}<div class="voice-meta">${esc(voiceName())}<span>${snapshot.services.tts?'Edge TTS':'未启用'}</span></div>${previewBox()}</section>
+    <section class="card">${heading('声音预览','voice')}<div class="voice-meta">${esc(voiceName())}<span>${ttsLabel()}</span></div>${previewBox()}</section>
     <section class="card">${heading('本地音乐')}
       <small>${snapshot.tracks} 首 WAV · 播放到实体音箱</small>
       <div class="actions">${[['start','从头播放'],['pause','暂停'],['play','继续'],['next','下一首'],['stop','停止']].map(([act,name])=>`<button class="soft" data-do="control" data-music="${act}" ${!attached||!snapshot.tracks?'disabled':''}>${name}</button>`).join('')}</div></section>
-    <section class="card">${heading('对话模式','simulator')}
-      ${line('文字',snapshot.services.chat?'兼容接口':'本地演示')}
-      ${line('消息留存','仅本次连接')}
-      <small>启用外部服务后，请先确认服务商的数据政策。</small></section>
+    <section class="card">${heading('前台语音引擎','simulator')}
+      ${engineSwitcher()}
+      <small>${snapshot.config.engine==='moss-live'?'全双工流式：支持原生抢话打断与端到端低延迟对话。':'传统串联：本地 VAD + ASR + 流式 SSE LLM + 分句 TTS。'}</small></section>
   </div>`
 }
 function choose(title,key,rows) {
@@ -170,19 +184,25 @@ function slider(title,key,min,max,step,unit='') {
 }
 function voice() {
   const k='edge_voice'
+  const mossVoices=snapshot.voices.moss_voice_id||snapshot.moss?.voices||[]
+  const scenarios=[{id:'eager',name:'灵敏（快速插话）'},{id:'normal',name:'平衡（默认）'},{id:'cautious',name:'谨慎（抗环境噪）'}]
   return `<div class="grid">
-    <section class="card">${heading('语音合成')}
-      ${choose('音色',k,snapshot.voices[k])}
+    <section class="card">${heading('传统链路 · 语音合成')}
+      ${choose('Edge 音色',k,snapshot.voices[k])}
       <label class="field" for="tts-text"><span>试听文本<output id="tts-count">${previewText.length} / 200</output></span>
         <textarea id="tts-text" rows="3" maxlength="200" placeholder="输入想听的内容…">${esc(previewText)}</textarea></label>
-      <small>该功能需在服务端启用 Edge TTS；文本会发给微软合成，音频只在本浏览器播放。</small>
+      <small>支持 Edge TTS（R1_EDGE_TTS=1）或自定义 OpenAI 兼容 TTS（R1_TTS_URL）。试听音频仅在本浏览器播放。</small>
       ${previewBox()}</section>
+    <section class="card">${heading('MOSS Live 1.1 · 全双工设置')}
+      ${line('引擎状态',badge(snapshot.services.moss,'已配置','未配置'))}
+      ${choose('默认音色','moss_voice_id',mossVoices)}
+      ${choose('接话灵敏度','moss_scenario_preset',scenarios)}
+      <small>在服务端设置环境变量 MOSS_API_KEY 后，可在总览或 3D 模拟器中一键切换至 MOSS Live 全双工模式。</small></section>
     <section class="card">${heading('声纹识别')}
       ${toggle('识别说话人','speaker_enabled')+slider('匹配阈值','speaker_threshold',.1,.99,.01)}
       ${Object.entries(snapshot.members).map(([k,n])=>line(esc(k),esc(n)+' 条样本')).join('')||blank('还没有录入声纹')}
       <button class="soft" data-do="enroll">${icon('plus')}添加声纹</button><small>仅供模拟器显示匹配结果；特征保存在网关内存，重启清除。</small></section>
     <section class="card">${heading('说话检测')+slider('语音阈值','vad_threshold',.1,.95,.01)+slider('停顿时长','vad_silence_s',.2,2.5,.05,' 秒')}</section>
-    <section class="card">${heading('使用提示')}<p>拖动机身旋转视角，滑动顶环调节网页音量。实体音量请用总览的设置音量按钮。</p><small>这里的设置仅在网关运行期间有效。</small></section>
     </div>`
 }
 function elapsed(s) {
@@ -319,6 +339,14 @@ async function action(b) {
     case 'volume': return modal('设置音量','<form id="volume" class="inline"><input aria-label="音量百分比" required type="number" name="value" min="0" max="100" placeholder="0 – 100 %"><button class="primary">设置</button></form>')
     case 'enroll': return openEnrollment()
     case 'control': return command({action:b.dataset.music})
+    case 'engine': {
+      const target=b.dataset.engine
+      if(!target||target===snapshot.config.engine) return
+      const config=await api('settings',{engine:target})
+      snapshot={...snapshot,config:{...snapshot.config,...config}}
+      notice(target==='moss-live'?'已切换至 MOSS Live 全双工':'已切换至传统串联引擎')
+      return paint()
+    }
   }
 }
 document.addEventListener('click',async e=>{

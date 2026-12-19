@@ -75,11 +75,15 @@ window.R1Studio=(()=>{
   return {controls,stage,mount,level,get volume(){return volume}}
 })()
 
-// Manual wake only. Audio becomes an editable draft, never an automatic command.
+// Browser 3D simulator supporting both Traditional streaming and MOSS Live full-duplex.
 window.R1Simulator=(()=>{
   let cleanup
   const dispose=()=>{cleanup?.();cleanup=null}
   function view() {
+    const mossReady=!!snapshot?.services?.moss
+    const mossVoices=(snapshot?.voices?.moss_voice_id||snapshot?.moss?.voices||[])
+    const curVoice=snapshot?.config?.moss_voice_id||mossVoices[0]?.id||''
+    const curScenario=snapshot?.config?.moss_scenario_preset||'normal'
     return `<div id="r1-sim">
       <section class="card sim-device">
         <div class="sim-studio">
@@ -88,10 +92,22 @@ window.R1Simulator=(()=>{
           <div id="sim-center-hint">拖动旋转 · 顶部中心键连接模拟器</div>
         </div>
         <div class="sim-controls">
+          <div class="sim-mode-tabs" role="tablist" aria-label="模拟引擎模式">
+            <button type="button" class="primary" role="tab" aria-selected="true" id="sim-mode-trad">传统串联</button>
+            <button type="button" class="soft" role="tab" aria-selected="false" id="sim-mode-moss" ${mossReady?'':'disabled title="请先配置 MOSS_API_KEY"'}>MOSS Live 全双工</button>
+          </div>
+          <div class="sim-moss-opts" id="sim-moss-opts" hidden>
+            <select id="sim-moss-voice" aria-label="MOSS 音色">${mossVoices.map(v=>`<option value="${esc(v.id)}" ${v.id===curVoice?'selected':''}>${esc(v.name)}</option>`).join('')}</select>
+            <select id="sim-moss-scenario" aria-label="接话灵敏度">
+              <option value="eager" ${curScenario==='eager'?'selected':''}>灵敏（快插话）</option>
+              <option value="normal" ${curScenario==='normal'?'selected':''}>平衡（默认）</option>
+              <option value="cautious" ${curScenario==='cautious'?'selected':''}>谨慎（抗噪）</option>
+            </select>
+          </div>
           ${R1Studio.controls('浏览器音量')}
           <div class="sim-links"><button class="primary" id="sim-connect">连接模拟器</button>
             <button id="sim-wake" class="soft" disabled>${icon('audio-lines')}测试唤醒词</button></div>
-          <p id="sim-wake-tip">在浏览器中模拟，不占用实体音箱。可直接对话或单独测试唤醒词。</p>
+          <p id="sim-wake-tip">在浏览器中模拟，不占用实体音箱。可切换传统串联或 MOSS Live 全双工模式。</p>
         </div>
       </section>
       <section class="card sim-chat">
@@ -101,14 +117,14 @@ window.R1Simulator=(()=>{
             ${['现在几点了？','请介绍一下你自己','帮我列一份明天的出行清单'].map(t=>`<button class="soft" data-example>${t}</button>`).join('')}
           </div>
         </div>
-        <div id="sim-note" role="status">录音交给 网关 识别，可先修改文字。</div>
+        <div id="sim-note" role="status">录音交给网关识别，可先修改文字。</div>
         <div class="sim-compose">
           <textarea rows="2" maxlength="500" aria-label="要发给语音助手的内容" placeholder="点击说话，或直接输入问题…"></textarea>
           <div class="actions"><button id="sim-mic" class="soft" disabled>${icon('mic')}点击说话</button>
           <button id="sim-discard" class="ib" aria-label="取消录音" title="取消录音" hidden>${icon('x')}</button>
           <button class="primary" id="sim-send" disabled>核对并发送</button></div>
         </div>
-        <p>与音箱独立。启用模型或在线合成时，提问或回复文本将发送给所选服务。</p>
+        <p>与实体音箱独立。启用在线服务时，提问或回复将发送给所选服务。</p>
       </section>
     </div>`
   }
@@ -119,12 +135,19 @@ window.R1Simulator=(()=>{
     const stop=$('#sim-stop'), send=$('#sim-send'), vol=$('input[type=range]',root)
     const wake=$('#sim-wake'), wakeTip=$('#sim-wake-tip')
     const hint=$('#sim-center-hint'), motion=matchMedia('(prefers-reduced-motion: reduce)')
+    const modeTrad=$('#sim-mode-trad'), modeMoss=$('#sim-mode-moss'), mossOpts=$('#sim-moss-opts')
+    const mossVoice=$('#sim-moss-voice'), mossScenario=$('#sim-moss-scenario')
+    let simMode='traditional', mossActive=false, liveMic=null, liveMuted=false, partialNode=null
     let checkingWake=false, hasWake=false, wakeTimer, wakePulse=false, analyser, samples, meterFrame=0
     let socket, ctx, gain, playId, next=0, rate=24000, done=false
     let online=false, recording=false, asking=false, transcribing=false, running=false
-    const sources=new Set(), replies=new Map(), jobs=new Map()
+    const sources=new Set(), replies=new Map()
     const speaker=R1Studio.mount($('.sim-device',root),'simulator',()=>{
       if(!online) { if(!socket) connect.click();return }
+      if(simMode==='moss-live') {
+        if(playId||running) return stop.click()
+        return record.click()
+      }
       if(asking) return discard.click()
       if(recording) return (checkingWake?wake:record).click()
       if(running||playId) return stop.click()
@@ -135,6 +158,7 @@ window.R1Simulator=(()=>{
     })
     function syncLight(power=0) {
       const state=!online?(socket?'loading':'offline'):
+        (simMode==='moss-live'&&mossActive&&!liveMuted&&!playId&&!running)?'listening':
         recording?(checkingWake?'wake':'listening'):
         asking?'loading':playId?'speaking':running||transcribing?'thinking':wakePulse?'wake':'idle'
       speaker.update(state,power)
@@ -148,27 +172,47 @@ window.R1Simulator=(()=>{
     }
     function status(text) {
       syncLight()
-      const action=!online?(socket?'正在连接…':'连接模拟器'):asking?'取消授权请求':recording?(checkingWake?'结束检测':'结束并识别'):running||playId?'打断回答':transcribing?'正在识别…':'开始录音'
+      const isMoss=simMode==='moss-live'
+      mossOpts.hidden=!isMoss
+      modeTrad.className=isMoss?'soft':'primary'
+      modeMoss.className=isMoss?'primary':'soft'
+      modeTrad.setAttribute('aria-selected',String(!isMoss))
+      modeMoss.setAttribute('aria-selected',String(isMoss))
+      const action=!online?(socket?'正在连接…':'连接模拟器'):
+        isMoss?(playId||running?'打断回答':(liveMic&&!liveMuted?'静音麦克风':'开启实时麦')):
+        asking?'取消授权请求':recording?(checkingWake?'结束检测':'结束并识别'):running||playId?'打断回答':transcribing?'正在识别…':'开始录音'
       hint.textContent='拖动旋转 · 滑动顶环调音量 · 中心键'+action
       $('.r1-object',root).setAttribute('aria-label','浏览器模拟音箱，中心键'+action+'。滑动顶环调整浏览器音量。')
       bar.textContent=text
-      root.classList.toggle('sim-active',recording||!!playId)
-      connect.textContent=online?'断开连接':socket?'正在连接…':'连接模拟器'
+      root.classList.toggle('sim-active',recording||!!playId||(isMoss&&mossActive&&!liveMuted))
+      connect.textContent=online?'断开连接':socket?'正在连接…':(isMoss?'启动 MOSS Live':'连接模拟器')
       connect.disabled=!!socket&&!online
-      record.disabled=!online||transcribing||asking||running||!!playId
-      wake.disabled=!hasWake||record.disabled||(recording&&!checkingWake)
-      if(recording&&checkingWake) record.disabled=true
-      wake.innerHTML=recording&&checkingWake?icon('square')+'结束检测':icon('audio-lines')+'测试唤醒词'
-      record.innerHTML=recording&&!checkingWake?icon('square')+'结束并识别':icon('mic')+'点击说话'
-      discard.hidden=!(recording||asking)
-      field.disabled=transcribing||asking||recording
-      send.disabled=!online||field.disabled||!field.value.trim()||running||!!playId
-      stop.disabled=!online||!(running||playId)
+      if(isMoss) {
+        record.disabled=!online||!mossActive
+        record.innerHTML=(liveMic&&!liveMuted)?icon('mic')+'静音麦':icon('mic')+'开启实时麦'
+        wake.disabled=true
+        discard.hidden=true
+        field.disabled=!online||!mossActive
+        send.textContent='发送'
+        send.disabled=!online||!mossActive||!field.value.trim()
+        stop.disabled=!online||!(running||playId)
+      } else {
+        record.disabled=!online||transcribing||asking||running||!!playId
+        wake.disabled=!hasWake||record.disabled||(recording&&!checkingWake)
+        if(recording&&checkingWake) record.disabled=true
+        wake.innerHTML=recording&&checkingWake?icon('square')+'结束检测':icon('audio-lines')+'测试唤醒词'
+        record.innerHTML=recording&&!checkingWake?icon('square')+'结束并识别':icon('mic')+'点击说话'
+        discard.hidden=!(recording||asking)
+        field.disabled=transcribing||asking||recording
+        send.textContent='核对并发送'
+        send.disabled=!online||field.disabled||!field.value.trim()||running||!!playId
+        stop.disabled=!online||!(running||playId)
+      }
     }
-    function row(label,text) {
+    function row(label,text,cls='') {
       $('.sim-intro',root)?.remove()
       const entry=document.createElement('div'), who=document.createElement('small'), copy=document.createElement('div')
-      entry.className='sim-entry'+(label==='我'?' mine':'')
+      entry.className='sim-entry'+(label==='我'?' mine':'')+(cls?' '+cls:'')
       who.textContent=label
       copy.textContent=text
       entry.append(who,copy)
@@ -179,7 +223,7 @@ window.R1Simulator=(()=>{
     }
     function transmit(data) {
       if(socket?.readyState!==WebSocket.OPEN) return false
-      socket.send(data instanceof Blob?data:JSON.stringify(data))
+      socket.send(data instanceof Blob||data instanceof Uint8Array?data:JSON.stringify(data))
       return true
     }
     function clearAudio() {
@@ -194,7 +238,7 @@ window.R1Simulator=(()=>{
       transmit({type:'playback.ended',play_id:playId})
       clearAudio()
       running=false
-      status('可以继续说话')
+      status(simMode==='moss-live'&&mossActive?'全双工聆听中':'可以继续说话')
     }
     function play(data) {
       if(!playId||!ctx||ctx.state!=='running'||data.byteLength%2) return
@@ -235,19 +279,41 @@ window.R1Simulator=(()=>{
         status(transcribing?(checkingWake?'正在检测…':'正在识别…'):'已断开')
       }
     })
+    function stopLiveMic() {
+      liveMic?.stop()
+      liveMic=null
+    }
+    async function startLiveMic() {
+      if(liveMic?.active) return
+      liveMic=R1Mic.createLive({
+        onFrame:(frame,pcm)=>{
+          if(liveMuted||!mossActive) return
+          transmit(frame)
+          if(!motion.matches&&!playId&&pcm) syncLight(R1Studio.level(pcm))
+        },
+        onError:msg=>{stopLiveMic();note.textContent=msg+'（仍可直接输入文字对话）';status('文字模式')}
+      })
+      liveMuted=false
+      const ok=await liveMic.start()
+      if(ok) status('全双工聆听中')
+    }
     function cancelMic() {
       mic?.cancel()
+      stopLiveMic()
       recording=asking=transcribing=false
     }
     function disconnect(message) {
       const old=socket
+      if(old?.readyState===WebSocket.OPEN && mossActive) {
+        try { old.send(JSON.stringify({type:'moss.stop'})) } catch {}
+      }
       clearTimeout(wakeTimer);wakePulse=false
-      socket=null;online=running=false
+      socket=null;online=running=mossActive=false;partialNode=null
       cancelMic();clearAudio()
       if(old) old.close()
       if(ctx) ctx.close().catch(()=>{})
       ctx=gain=analyser=samples=null
-      replies.clear();jobs.clear()
+      replies.clear()
       status('未连接')
       note.textContent=message
     }
@@ -257,9 +323,38 @@ window.R1Simulator=(()=>{
       switch(p.type) {
         case 'session.ready':
           online=true;rate=p.rate;hasWake=p.kws
-          wakeTip.textContent=hasWake?'用 网关 上的 R1 同款模型检测「你好小智」或「小智小智」。仅测录音，不代表真机拾音效果。对话免唤醒，不测试点歌。':'网关 未安装唤醒词模型，可直接点击说话。'
-          note.textContent='录音只转为草稿，确认后才交给助手。'
-          status('已连接 · 手动唤醒');break
+          if(simMode==='moss-live') {
+            note.textContent='正在握手 MOSS Live 1.1 实时全双工通道…'
+            status('正在启动 MOSS…')
+            transmit({type:'moss.start',voice_id:mossVoice.value,scenario_preset:mossScenario.value})
+          } else {
+            wakeTip.textContent=hasWake?'用网关上的 R1 同款模型检测「你好小智」或「小智小智」。仅测录音，对话免唤醒。':'网关未安装唤醒词模型，可直接点击说话。'
+            note.textContent='录音只转为草稿，确认后才交给助手。'
+            status('已连接 · 传统串联')
+          }
+          break
+        case 'moss.ready':
+          mossActive=true
+          note.textContent=`MOSS Live 已就绪（会话 ${String(p.session_id||'').slice(0,12)}），可直接说话或输入文字。`
+          status('正在打开麦克风…')
+          startLiveMic()
+          break
+        case 'moss.state':
+          if(p.state==='listening') status('正在听你说…')
+          else if(p.state==='thinking') { running=true; status('正在思考…') }
+          else if(p.state==='idle') { running=false; if(!playId) status('全双工聆听中') }
+          else if(p.state==='configured') note.textContent='MOSS 配置已实时更新。'
+          break
+        case 'moss.usage': {
+          mossActive=false; stopLiveMic()
+          const sec=p.usage?.total_seconds
+          if(sec!=null) row('用量',`本次 MOSS 会话时长约 ${sec} 秒`)
+          status('MOSS 已停止')
+          break
+        }
+        case 'tool.event':
+          if(p.phase==='end'&&p.summary) row('工具 · '+p.name,p.summary,'sim-tool')
+          break
         case 'wake.result':
           transcribing=false
           if(p.word) {
@@ -267,8 +362,13 @@ window.R1Simulator=(()=>{
             wakeTimer=setTimeout(()=>{wakePulse=false;syncLight()},1500)
           }
           if(p.retry) {note.textContent='请间隔两秒再试，每次录制不超过 6 秒。';status('请重试');break}
-          note.textContent=p.unavailable?'网关 未安装唤醒词模型':p.word?'检测到「'+p.word+'」，可点击说话。':'未检测到唤醒词，请说「你好小智」或「小智小智」。'
+          note.textContent=p.unavailable?'网关未安装唤醒词模型':p.word?'检测到「'+p.word+'」，可点击说话。':'未检测到唤醒词，请说「你好小智」或「小智小智」。'
           status(p.word?'唤醒词匹配':'未匹配');break
+        case 'input.partial':
+          if(!partialNode) partialNode=row('我（识别中）',p.text,'sim-partial')
+          else partialNode.textContent=p.text
+          log.scrollTop=log.scrollHeight
+          break
         case 'draft':
           transcribing=false
           field.value=p.text.slice(0,500)
@@ -279,6 +379,7 @@ window.R1Simulator=(()=>{
           note.textContent='没有识别到有效对话，请重试或输入文字。'
           status('等待说话');break
         case 'input.finalized':
+          if(partialNode) { partialNode.parentElement.remove(); partialNode=null }
           row('我',p.text);status('正在思考…');break
         case 'assistant.delta': case 'assistant.done': {
           let item=replies.get(p.turn_id)
@@ -298,7 +399,7 @@ window.R1Simulator=(()=>{
         case 'speech.cancel': clearAudio();status(running?'正在处理…':'已打断');break
         case 'turn.idle': case 'voice.exit':
           running=false
-          if(!playId&&!recording&&!transcribing) status('可以继续说话')
+          if(!playId&&!recording&&!transcribing) status(simMode==='moss-live'&&mossActive?'全双工聆听中':'可以继续说话')
           break
         case 'volume':
           vol.value=(p.mode==='delta'?+vol.value:0)+p.value
@@ -310,6 +411,22 @@ window.R1Simulator=(()=>{
           clearAudio();note.textContent=p.message;status('请重试');break
       }
     }
+    function switchMode(target) {
+      if(target===simMode) return
+      if(socket) disconnect('已切换模式，请重新连接。')
+      simMode=target
+      wakeTip.textContent=target==='moss-live'
+        ?'全双工实时流：支持边说边听与随时插话打断；使用本机麦克风 16 kHz 直推。'
+        :'在浏览器中模拟，不占用实体音箱。可直接对话或单独测试唤醒词。'
+      note.textContent=target==='moss-live'
+        ?'点击「启动 MOSS Live」建立实时全双工会话。'
+        :'录音交给网关识别，可先修改文字。'
+      status('待连接')
+    }
+    modeTrad.onclick=()=>switchMode('traditional')
+    modeMoss.onclick=()=>switchMode('moss-live')
+    mossVoice.onchange=()=>{ if(mossActive) transmit({type:'moss.config',voice_id:mossVoice.value}) }
+    mossScenario.onchange=()=>{ if(mossActive) transmit({type:'moss.config',scenario_preset:mossScenario.value}) }
     connect.onclick=()=>{
       if(socket) return disconnect('连接已断开，再次连接将开启新对话。')
       enableAudio()
@@ -318,8 +435,8 @@ window.R1Simulator=(()=>{
       const ws=socket=new WebSocket(url,'r1.console.v1')
       ws.binaryType='arraybuffer'
       ws.onmessage=e=>{if(ws===socket) receive(e)}
-      ws.onclose=e=>{if(ws===socket) disconnect(e.code===1008?'登录已失效，请重新登录。':'连接已断开，请检查 网关 或关闭其他模拟器后重试。')}
-      if(log.querySelector('.sim-entry')) row('模拟器','新对话')
+      ws.onclose=e=>{if(ws===socket) disconnect(e.code===1008?'登录已失效，请重新登录。':'连接已断开，请检查网关或关闭其他模拟器后重试。')}
+      if(log.querySelector('.sim-entry')) row('模拟器',simMode==='moss-live'?'新全双工会话':'新对话')
       status('正在连接…')
     }
     async function startCapture(testWake) {
@@ -333,7 +450,15 @@ window.R1Simulator=(()=>{
         note.textContent=testWake?'请说「你好小智」或「小智小智」，然后点结束检测。最长 6 秒，不会提交给助手。':'说完点击结束，最长 30 秒。识别结果将替换输入框内容。'
       }
     }
-    record.onclick=()=>startCapture(false)
+    record.onclick=()=>{
+      if(simMode==='moss-live') {
+        if(!liveMic?.active) { enableAudio(); startLiveMic(); return }
+        liveMuted=!liveMuted
+        status(liveMuted?'麦克风已静音':'全双工聆听中')
+        return
+      }
+      startCapture(false)
+    }
     wake.onclick=()=>startCapture(true)
     discard.onclick=()=>{cancelMic();note.textContent='已放弃录音';status('等待说话')}
     field.oninput=()=>status(bar.textContent)
@@ -342,7 +467,16 @@ window.R1Simulator=(()=>{
     }
     send.onclick=()=>{
       const text=field.value.trim()
-      if(!text||send.disabled||!confirm('确认发送给助手？启用在线服务时文本可能离开局域网。\n\n'+text)) return
+      if(!text||send.disabled) return
+      if(simMode==='moss-live') {
+        enableAudio()
+        if(transmit({type:'moss.text',text})) {
+          field.value='';running=true
+          status('正在思考…')
+        }
+        return
+      }
+      if(!confirm('确认发送给助手？启用在线服务时文本可能离开局域网。\n\n'+text)) return
       enableAudio()
       if(transmit({type:'submit',text,confirmed:true})) {
         field.value='';running=true
@@ -355,7 +489,7 @@ window.R1Simulator=(()=>{
       status('已打断')
     }
     function hidden() {
-      if(document.hidden && (asking||recording)) discard.click()
+      if(document.hidden && simMode!=='moss-live' && (asking||recording)) discard.click()
       if(!document.hidden && playId && !meterFrame) meter()
     }
     status('待连接')

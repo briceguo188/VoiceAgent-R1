@@ -248,3 +248,11 @@ select:hover,input:not([type=range]):hover{border-color:var(--lilac)}
   .tabs .status{margin-left:0}.tabs button{font-size:13px}
 }
 .trio .actions{margin-top:12px;gap:8px;flex-wrap:wrap}.trio .actions .soft{padding-inline:12px;white-space:nowrap}
+.engine-switch{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:8px 0 12px}
+.engine-switch button{padding:0 10px;min-height:38px;font-size:13px}
+.sim-mode-tabs{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px}
+.sim-mode-tabs button{min-height:36px;font-size:13px;padding:0 10px}
+.sim-moss-opts{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.sim-moss-opts select{padding:8px 10px;font-size:12px}
+.sim-partial{color:var(--muted);font-style:italic;font-size:12px}
+.sim-tool{font-size:12px;color:var(--accent);background:var(--lav);padding:4px 10px;border-radius:10px;align-self:flex-start}
