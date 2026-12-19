@@ -626,9 +626,10 @@ public class Speaker extends Service {
         switch (type) {
             case "session.ready":
                 supersededStreak = 0;
+                fullDuplex = e.optBoolean("duplex", false);
                 connected = true;
                 reportMic();
-                Log.i(TAG, "gateway ready");
+                Log.i(TAG, "gateway ready duplex=" + fullDuplex);
                 break;
             case "awake":
                 if (until > 0 || e.optBoolean("force", false)) {

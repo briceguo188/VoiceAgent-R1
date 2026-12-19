@@ -35,21 +35,56 @@ def library(folder):
     return tracks
 
 
+def _validate_endpoint(url: str, *, schemes: tuple[str, ...], name: str) -> None:
+    p = urlsplit(url)
+    loopback_ok = p.scheme in ("http", "ws") and p.hostname in ("localhost", "127.0.0.1", "::1")
+    if not (p.scheme in schemes or loopback_ok) or not p.hostname or p.username or p.password or p.query or p.fragment:
+        raise ValueError(f"Use a complete HTTPS/WSS or loopback URL for {name}")
+
+
 def configured_runtime():
     url, model = os.getenv("R1_CHAT_URL", ""), os.getenv("R1_CHAT_MODEL", "")
     if url or model:
-        p = urlsplit(url)
-        local = p.scheme == "http" and p.hostname in ("localhost", "127.0.0.1", "::1")
-        if not (p.scheme == "https" or local) or not p.hostname or not model or p.username or p.password or p.query or p.fragment:
-            raise ValueError("Set R1_CHAT_MODEL and a complete HTTPS or loopback R1_CHAT_URL")
-    return Runtime(Models(ROOT / "models"), library(ROOT / "music"), url, model,
-                   os.getenv("R1_CHAT_KEY", ""), os.getenv("R1_EDGE_TTS") == "1")
+        _validate_endpoint(url, schemes=("https",), name="R1_CHAT_URL")
+        if not model:
+            raise ValueError("Set R1_CHAT_MODEL alongside R1_CHAT_URL")
+    tts_url = os.getenv("R1_TTS_URL", "")
+    tts_model = os.getenv("R1_TTS_MODEL", "")
+    if tts_url or tts_model:
+        _validate_endpoint(tts_url, schemes=("https",), name="R1_TTS_URL")
+        if not tts_model:
+            raise ValueError("Set R1_TTS_MODEL alongside R1_TTS_URL")
+    return Runtime(
+        Models(ROOT / "models"),
+        library(ROOT / "music"),
+        url,
+        model,
+        os.getenv("R1_CHAT_KEY", ""),
+        os.getenv("R1_EDGE_TTS") == "1",
+        tts_url=tts_url,
+        tts_model=tts_model,
+        tts_voice=os.getenv("R1_TTS_VOICE", "alloy"),
+        tts_key=os.getenv("R1_TTS_KEY", ""),
+    )
+
+
+async def _close_superseded(old: Session) -> None:
+    try:
+        await asyncio.wait_for(old.ws.close(code=4000, message=b"superseded"), timeout=0.5)
+    except Exception:
+        transport = getattr(getattr(old.ws, "_req", None), "transport", None)
+        if transport is not None:
+            try:
+                transport.abort()
+            except Exception:
+                pass
 
 
 def application(rt, admin, pair):
     if admin == pair or not all(re.fullmatch("[0-9a-f]{64}", k) for k in (admin, pair)):
         raise RuntimeError("Initialize fresh, independent keys first")
     dashboard = Dashboard(admin, rt)
+    evict_tasks: set[asyncio.Task] = set()
 
     @web.middleware
     async def auth(request, handler):
@@ -68,15 +103,21 @@ def application(rt, admin, pair):
         return await handler(request)
 
     async def voice(request):
-        if rt.device is not None:
-            raise web.HTTPConflict()
         ws = web.WebSocketResponse(heartbeat=20, max_msg_size=16384, compress=False)
-        rt.device = Session(ws, rt)
+        await ws.prepare(request)
+        session = Session(ws, rt)
+        old = rt.device
+        if old is not None and old is not session:
+            old._superseded = True
+            t = asyncio.create_task(_close_superseded(old))
+            evict_tasks.add(t)
+            t.add_done_callback(evict_tasks.discard)
+        rt.device = session
         try:
-            await ws.prepare(request)
-            await rt.device.serve()
+            await session.serve()
         finally:
-            rt.device = None
+            if rt.device is session:
+                rt.device = None
         return ws
 
     async def music(request):
@@ -96,6 +137,8 @@ def application(rt, admin, pair):
         if rt.device is not None:
             sockets.append(rt.device.ws)
         await asyncio.gather(*(ws.close(code=1001) for ws in sockets), return_exceptions=True)
+        if evict_tasks:
+            await asyncio.gather(*list(evict_tasks), return_exceptions=True)
 
     app = web.Application(middlewares=[auth], client_max_size=4 * 1024 * 1024)
     app.router.add_get("/r1", voice, name="device")
