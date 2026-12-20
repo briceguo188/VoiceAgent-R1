@@ -424,14 +424,17 @@ public class Speaker extends Service {
                             nonzero |= v != 0;
                             pow0 += (double)v * v;
                         }
-                        silent = nonzero ? 0 : silent + count;
+                        // Factory 4mic-aec DSP aggressively gates silence to exact zeros while armed
+                        // (set4MicWakeUpStatus(1)); do not mistake gated wake silence for a dead mic.
+                        boolean arrayWakeGated = use4Mic && (until > now() || speaking);
+                        silent = (nonzero || arrayWakeGated) ? 0 : silent + count;
                         if (nonzero && !micReady) {
                             micReady = true;
                             reportMic();
                             int rms0 = (int)Math.sqrt(pow0 / count);
                             Log.i(TAG, "mic ready mode=" + micMode + " rms0=" + rms0);
                         }
-                        if (silent > 16000 * 12) throw new IOException("silent mic");
+                        if (silent > (use4Mic ? 16000 * 60 : 16000 * 12)) throw new IOException("silent mic");
                         if (kwsResetNeeded) {
                             kwsResetNeeded = false;
                             if (stream != null) { stream.release(); stream = null; }

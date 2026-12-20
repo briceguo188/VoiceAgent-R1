@@ -155,6 +155,7 @@ class Session:
         self.messages = []
         self.mic_mode = ""
         self.array_gain = 4.0
+        self._last_tts_end_mono = 0.0
         self.denoiser = (
             None
             if browser
@@ -408,7 +409,18 @@ class Session:
     def busy(self):
         return self.play_id is not None or (self.task is not None and not self.task.done())
 
-    def _normalize_array_pcm(self, data: bytes) -> bytes:
+    def _assistant_playing_audio(self) -> bool:
+        if self.play_id:
+            return True
+        moss = getattr(self, "moss", None)
+        if moss is not None and (
+            getattr(moss, "_active_audio_started", False) or getattr(moss, "_draining_play_id", "")
+        ):
+            return True
+        tts_end = float(getattr(self, "_last_tts_end_mono", 0.0) or 0.0)
+        return tts_end > 0.0 and (time.monotonic() - tts_end) < 0.28
+
+    def _normalize_array_pcm(self, data: bytes, *, tts_protect: bool = False) -> bytes:
         if self.mic_mode != "4mic-aec":
             return data
         block = np.frombuffer(data, dtype="<i2")
@@ -416,7 +428,10 @@ class Session:
             return data
         peak = int(max(abs(int(block.min())), abs(int(block.max()))))
         ceiling = 29000 / max(1, peak)
-        self.array_gain = min(ceiling, self.array_gain + 0.04 * (5.0 - self.array_gain))
+        if tts_protect and self._assistant_playing_audio():
+            self.array_gain = min(ceiling, self.array_gain + 0.35 * (2.2 - self.array_gain))
+        else:
+            self.array_gain = min(ceiling, self.array_gain + 0.04 * (5.0 - self.array_gain))
         return (block.astype(np.float32) * self.array_gain).astype("<i2").tobytes()
 
     async def _process_array_pcm(self, data: bytes) -> bytes:
@@ -434,7 +449,7 @@ class Session:
             )
         if denoiser is not None:
             denoiser.note_inactive()
-        return self._normalize_array_pcm(data)
+        return self._normalize_array_pcm(data, tts_protect=(mode != "off"))
 
     async def frame(self, data):
         if self.browser and data.startswith(b"PCM1"):
@@ -498,11 +513,13 @@ class Session:
                     self.until = time.monotonic() + 13
             elif self.play_id and pid == self.play_id:
                 self.play_id = None
+                self._last_tts_end_mono = time.monotonic()
                 if self.until:
                     self.until = time.monotonic() + 13
         elif not self.browser and kind == "wake":
             self._sleep_pending = False
             self._moss_boot_failed = False
+            self._last_tts_end_mono = 0.0
             if self.denoiser is not None:
                 self.denoiser.reset()
             self.array_gain = 2.0 if getattr(self.rt, "music_playing", False) else 4.0

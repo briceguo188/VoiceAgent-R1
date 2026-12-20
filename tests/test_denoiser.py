@@ -126,6 +126,62 @@ class DenoiserSessionTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 sess.denoiser.close()
 
+    async def test_tts_playback_gain_cap_tail_recovery_and_off_rollback(self):
+        with tempfile.TemporaryDirectory() as td:
+            rt = Runtime(Models(Path(td)), {}, moss_key="test-key", default_engine="moss-live")
+            ws = SimpleNamespace(closed=False, send_json=AsyncMock(), send_bytes=AsyncMock())
+            sess = Session(ws, rt, browser=False)
+            sess.mic_mode = "4mic-aec"
+            sess.until = time.monotonic() + 30
+            sess.array_gain = 5.0
+
+            class _FakeMoss:
+                starting = False
+                started = True
+                client = SimpleNamespace(connected=True)
+                _active_audio_started = False
+                _draining_play_id = ""
+
+                async def handle_pcm_frame(self, pcm: bytes):
+                    pass
+
+                def has_inflight_activity(self) -> bool:
+                    return False
+
+            sess.moss = _FakeMoss()
+            try:
+                frame = _pcm_frame(np.full(640, 0.01, dtype=np.float32))
+                self.assertFalse(sess._assistant_playing_audio())
+
+                # During TTS playback, gain attacks smoothly from 5.0 toward 2.2
+                sess.moss._active_audio_started = True
+                for _ in range(5):
+                    await sess.frame(frame)
+                self.assertLess(sess.array_gain, 2.6)
+                self.assertGreater(sess.array_gain, 2.2)
+
+                # Post-TTS 280ms tail keeps protection active
+                sess.moss._active_audio_started = False
+                sess._last_tts_end_mono = time.monotonic() - 0.10
+                prev_gain = sess.array_gain
+                await sess.frame(frame)
+                self.assertLessEqual(sess.array_gain, prev_gain)
+
+                # Once tail expires, gain recovers toward 5.0
+                sess._last_tts_end_mono = time.monotonic() - 0.40
+                prev_gain = sess.array_gain
+                await sess.frame(frame)
+                self.assertGreater(sess.array_gain, prev_gain)
+
+                # Rollback mode "off" strictly preserves legacy 5.0 ramp
+                sess.moss._active_audio_started = True
+                sess.array_gain = 4.5
+                rt.settings["music_denoise"] = "off"
+                await sess.frame(frame)
+                self.assertGreater(sess.array_gain, 4.5)
+            finally:
+                sess.denoiser.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -257,6 +257,7 @@ class MossBridge:
                 await self.client.report_playback_stopped(run_id, turn_id, played, reason=reason)
         self._clear_active_playback()
         self._clear_draining_playback()
+        setattr(self.session, "_last_tts_end_mono", 0.0)
 
     async def _report_playback_completed_once(self, run_id: str, turn_id: str) -> None:
         key = (run_id, turn_id)
@@ -317,6 +318,7 @@ class MossBridge:
         else:
             return
         await self._report_playback_completed_once(rid, tid)
+        setattr(self.session, "_last_tts_end_mono", time.monotonic())
         if getattr(self.session, "_sleep_pending", False) and not self.has_inflight_activity():
             self.session._finish_deferred_sleep()
 
@@ -407,6 +409,7 @@ class MossBridge:
                 await self.client.report_playback_stopped(eff_rid, eff_tid, played_ms, reason=reason)
             self._clear_active_playback()
             self._clear_draining_playback()
+            setattr(self.session, "_last_tts_end_mono", 0.0)
             self._active_run_id = ""
             self._active_turn_id = ""
             return
@@ -470,6 +473,13 @@ class MossBridge:
             return
 
         if action in ("connection.closed", "connection.error", "error"):
+            if action == "connection.closed":
+                was_speaking = bool(self._active_audio_started or self._active_play_id or self._draining_play_id)
+                self._clear_active_playback()
+                self._clear_draining_playback()
+                setattr(self.session, "_last_tts_end_mono", 0.0)
+                if was_speaking and not self.session.browser and not self.session.ws.closed:
+                    await self.session.emit("speech.cancel", reason="connection_closed")
             if not self._closing and self.session.browser:
                 msg = str(data.get("message") or (data.get("error") or {}).get("message") or "MOSS Live 连接异常")
                 await self.session.emit("error", message=msg)
@@ -550,6 +560,7 @@ class MossBridge:
             await asyncio.gather(*list(self._tool_tasks), return_exceptions=True)
         self._clear_active_playback()
         self._clear_draining_playback()
+        setattr(self.session, "_last_tts_end_mono", 0.0)
         usage: dict[str, Any] = {}
         if self.client is not None:
             usage = await self.client.close()
