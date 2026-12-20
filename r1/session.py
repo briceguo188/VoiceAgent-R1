@@ -9,6 +9,7 @@ import numpy as np
 from aiohttp import ClientSession, ClientTimeout, WSMsgType
 
 from .audio import samples
+from .denoiser import DEFAULT_DENOISE_MODE, DEFAULT_DENOISE_MODEL, MusicSpeechDenoiser
 from .moss_bridge import MossBridge, VALID_SCENARIOS
 from .moss_client import DEFAULT_MOSS_API_BASE, DEFAULT_MOSS_VOICE_ID, DEFAULT_MOSS_WS_BASE
 from .tts import pop_ready_clause, synthesize_edge_pcm, synthesize_openai_pcm
@@ -54,6 +55,7 @@ class Runtime:
         self.moss_ws_base = (moss_ws_base or DEFAULT_MOSS_WS_BASE).rstrip("/")
         self.moss_api_base = (moss_api_base or DEFAULT_MOSS_API_BASE).rstrip("/")
         self.device = None
+        self.music_playing = False
         initial_engine = "moss-live" if (default_engine == "moss-live" and self.moss_key) else "traditional"
         self.settings = {
             "engine": initial_engine,
@@ -64,6 +66,8 @@ class Runtime:
             "edge_voice": "zh-CN-XiaoxiaoNeural",
             "moss_voice_id": DEFAULT_MOSS_VOICE_ID,
             "moss_scenario_preset": "normal",
+            "music_denoise": DEFAULT_DENOISE_MODE,
+            "music_denoise_model": DEFAULT_DENOISE_MODEL,
         }
 
     @property
@@ -151,6 +155,14 @@ class Session:
         self.messages = []
         self.mic_mode = ""
         self.array_gain = 4.0
+        self.denoiser = (
+            None
+            if browser
+            else MusicSpeechDenoiser(
+                models_dir=getattr(getattr(runtime, "models", None), "path", None),
+                model_name=runtime.settings.get("music_denoise_model", DEFAULT_DENOISE_MODEL),
+            )
+        )
         self._superseded = False
         self._sleep_pending = False
         self._moss_boot_failed = False
@@ -164,6 +176,15 @@ class Session:
         return "moss-live" if (want == "moss-live" and self.rt.moss_ready) else "traditional"
 
     async def emit(self, kind, **data):
+        if not self.browser:
+            if kind == "music.play":
+                self.rt.music_playing = True
+            elif kind == "music.control":
+                act = data.get("action")
+                if act in ("pause", "stop"):
+                    self.rt.music_playing = False
+                elif act in ("play", "next", "previous"):
+                    self.rt.music_playing = True
         await self.ws.send_json({"type": kind, **data})
 
     async def close_moss(self, reason: str = "close") -> dict:
@@ -232,6 +253,9 @@ class Session:
         self._sleep_pending = False
         self.until = 0
         self.vad = None
+        if self.denoiser is not None:
+            self.denoiser.reset()
+        self.array_gain = 2.0 if getattr(self.rt, "music_playing", False) else 4.0
         if self.moss is not None and not self.browser:
             asyncio.create_task(self.close_moss(reason="sleep"))
 
@@ -395,6 +419,23 @@ class Session:
         self.array_gain = min(ceiling, self.array_gain + 0.04 * (5.0 - self.array_gain))
         return (block.astype(np.float32) * self.array_gain).astype("<i2").tobytes()
 
+    async def _process_array_pcm(self, data: bytes) -> bytes:
+        denoiser = getattr(self, "denoiser", None)
+        if self.mic_mode != "4mic-aec":
+            if denoiser is not None:
+                denoiser.note_inactive()
+            return data
+        mode = self.rt.settings.get("music_denoise", DEFAULT_DENOISE_MODE)
+        music_on = bool(getattr(self.rt, "music_playing", False))
+        if denoiser is not None and denoiser.should_enable(mode, music_on):
+            return await denoiser.process_pcm16(
+                data,
+                model_name=self.rt.settings.get("music_denoise_model", DEFAULT_DENOISE_MODEL),
+            )
+        if denoiser is not None:
+            denoiser.note_inactive()
+        return self._normalize_array_pcm(data)
+
     async def frame(self, data):
         if self.browser and data.startswith(b"PCM1"):
             if self.moss is not None and (self.moss.started or self.moss.starting):
@@ -406,7 +447,9 @@ class Session:
                 if self.moss is None and not self._moss_boot_failed:
                     self._start_device_moss()
                 if self.moss is not None:
-                    await self.moss.handle_pcm_frame(self._normalize_array_pcm(data))
+                    processed = await self._process_array_pcm(data)
+                    if processed:
+                        await self.moss.handle_pcm_frame(processed)
             return
 
         models = self.rt.models
@@ -427,7 +470,9 @@ class Session:
                 await self.emit("error")
                 await self.emit("voice.exit")
                 return
-            data = self._normalize_array_pcm(data)
+            data = await self._process_array_pcm(data)
+            if not data:
+                return
             if self.vad is None:
                 self.vad = models.vad(self.rt.settings)
             self.vad.accept_waveform(np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768)
@@ -458,6 +503,9 @@ class Session:
         elif not self.browser and kind == "wake":
             self._sleep_pending = False
             self._moss_boot_failed = False
+            if self.denoiser is not None:
+                self.denoiser.reset()
+            self.array_gain = 2.0 if getattr(self.rt, "music_playing", False) else 4.0
             want_engine = self._desired_device_engine()
             if want_engine != self.engine:
                 self.engine = want_engine
@@ -478,6 +526,9 @@ class Session:
                 self.until = time.monotonic() + 18
                 await self.emit("awake")
         elif not self.browser and kind == "sleep":
+            if self.denoiser is not None:
+                self.denoiser.reset()
+            self.array_gain = 2.0 if getattr(self.rt, "music_playing", False) else 4.0
             if self.moss is not None and self.moss.has_inflight_activity():
                 self._sleep_pending = True
                 self.until = max(self.until, time.monotonic() + 30)
@@ -557,5 +608,7 @@ class Session:
                 except Exception:
                     await self.emit("error", message="请检查音频格式和模型配置。")
         finally:
+            if self.denoiser is not None:
+                self.denoiser.close()
             await self.close_moss(reason="disconnect")
             await self.cancel()

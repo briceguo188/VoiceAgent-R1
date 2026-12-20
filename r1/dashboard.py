@@ -10,6 +10,7 @@ from urllib.parse import unquote
 from aiohttp import web
 
 from .audio import samples, waveform
+from .denoiser import DENOISE_MODES, MODEL_SPECS
 from .moss_bridge import VALID_SCENARIOS
 from .moss_client import BUILTIN_MOSS_VOICES, DEFAULT_MOSS_VOICE_ID, fetch_moss_voices
 from .session import Session
@@ -37,6 +38,10 @@ def valid(key, value):
         return isinstance(value, str) and bool(_VOICE_ID_RE.fullmatch(value))
     if key == "moss_scenario_preset":
         return value in VALID_SCENARIOS
+    if key == "music_denoise":
+        return value in DENOISE_MODES
+    if key == "music_denoise_model":
+        return value in MODEL_SPECS
     if key in RANGES and type(value) in (int, float):
         low, high = RANGES[key]
         return low <= value <= high and math.isfinite(value)
@@ -148,6 +153,7 @@ class Dashboard:
                 "tts": rt.tts_ready,
                 "tts_mode": "openai" if rt.tts_url else ("edge" if rt.online_tts else "off"),
                 "speaker": rt.models.speaker_ready,
+                "denoiser": getattr(rt.models, "denoiser_ready", False),
                 "chat": bool(rt.chat_url),
                 "moss": rt.moss_ready,
             },

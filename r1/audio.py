@@ -7,6 +7,8 @@ from functools import cached_property
 import numpy as np
 import sherpa_onnx as onnx
 
+from .denoiser import has_denoiser_model
+
 
 def samples(data, minimum=6400, maximum=480000):
     try:
@@ -41,6 +43,7 @@ class Models:
         self.asr_ready = all((path / f).is_file() for f in ("sensevoice/model.int8.onnx", "sensevoice/tokens.txt"))
         self.vad_ready = (path / "silero_vad.onnx").is_file()
         self.speaker_ready = (path / "speaker.onnx").is_file()
+        self.denoiser_ready = has_denoiser_model(path)
 
     @cached_property
     def recognizer(self):

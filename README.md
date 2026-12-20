@@ -49,6 +49,7 @@ python r1_server.py
 | 能力 | 环境变量或本地文件 |
 | --- | --- |
 | 本地 ASR / VAD / 声纹 | `models/sensevoice/{model.int8.onnx,tokens.txt}`、`models/silero_vad.onnx`、`models/speaker.onnx` |
+| 可选 · 放歌/白噪音流式神经降噪（`4mic-aec`） | 将 `sherpa-onnx` 官方 `speech-enhancement-models` 中的 `dpdfnet2.onnx`（推荐默认，或 `dpdfnet_baseline.onnx` / `dpdfnet4.onnx` / `gtcrn_simple.onnx`）放入 `models/`；默认 `music_denoise="auto"` 仅放歌时自动启用，安静环境直通 |
 | 传统链路 · 对话（SSE 流式） | `R1_CHAT_URL`（完整 `/v1/chat/completions` 地址）、`R1_CHAT_MODEL`、可选 `R1_CHAT_KEY` |
 | 传统链路 · Edge TTS | `R1_EDGE_TTS=1` |
 | 传统链路 · OpenAI 兼容 TTS | `R1_TTS_URL`（完整 `/v1/audio/speech` 地址）、`R1_TTS_MODEL`、可选 `R1_TTS_VOICE`（默认 `alloy`）、`R1_TTS_KEY` |
@@ -87,7 +88,7 @@ python -m unittest discover -s tests -v
 ## 目录结构
 
 - `r1_server.py`：HTTPS/WSS 网关入口、双引擎环境变量校验、连接重入平滑踢旧与优雅停机
-- `r1/session.py`：传统串联与 MOSS Live 双引擎会话调度、热切换与音频上行归一化
+- `r1/session.py`、`r1/denoiser.py`：传统串联与 MOSS Live 双引擎会话调度、热切换、音频上行归一化及可选流式神经降噪（DPDFNet2 / GTCRN）
 - `r1/tts.py`：Markdown 清洗、流式断句、Edge TTS 与 OpenAI 兼容 `/v1/audio/speech`
 - `r1/moss_client.py`、`r1/moss_bridge.py`：MOSS-Live-1.1 全双工客户端与音箱/模拟器桥接层
 - `r1/dashboard.py`、`r1/console/`：管理控制台 API、双引擎切换 UI 与 3D 浏览器模拟器
