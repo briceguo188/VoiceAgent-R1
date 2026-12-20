@@ -378,7 +378,7 @@ class Session:
             if self.browser and not self.ws.closed:
                 await self.emit("turn.idle")
             if not self.browser and not self.play_id and self.until:
-                self.until = time.monotonic() + 18
+                self.until = time.monotonic() + 13
                 self.vad = None
 
     def busy(self):
@@ -449,11 +449,12 @@ class Session:
             if self.moss is not None and self.moss.owns_play_id(pid):
                 await self.moss.handle_client_playback_ended(pid)
                 if not self.browser and self.until and not self._sleep_pending:
-                    self.until = time.monotonic() + 18
+                    # Match R1's unified 10s post-reply follow-up window (+3s server safety margin).
+                    self.until = time.monotonic() + 13
             elif self.play_id and pid == self.play_id:
                 self.play_id = None
                 if self.until:
-                    self.until = time.monotonic() + 18
+                    self.until = time.monotonic() + 13
         elif not self.browser and kind == "wake":
             self._sleep_pending = False
             self._moss_boot_failed = False
@@ -464,6 +465,7 @@ class Session:
             if want_engine == "moss-live":
                 self.until = time.monotonic() + 30
                 if self.moss is not None and (self.moss.starting or self.moss.started):
+                    self.moss.on_wake_rearmed()
                     if self.moss.started:
                         await self.moss.interrupt("wake")
                 else:

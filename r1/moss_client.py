@@ -87,8 +87,8 @@ class MossSessionConfig:
     reply_language: str = "zh"
     scenario_preset: str = "normal"  # eager | normal | cautious
     scenario_description: str = (
-        "普通室内智能音箱语音交互场景。仅当用户明确对助手说话或下达指令时回复，"
-        "对环境噪声与旁白保持静默。"
+        "用户刚通过唤醒词主动叫醒了智能音箱语音助手，正处于主动对话或 10 秒追问窗口中。"
+        "请积极、稳妥地回应用户对助手的提问和指令；仅忽略纯背景音乐、环境杂音或明显无关的旁人闲聊。"
     )
     persona_name: str = "小智"
     persona_aliases: list[str] = field(default_factory=lambda: ["你好小智", "小智小智"])

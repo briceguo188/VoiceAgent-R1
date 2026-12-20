@@ -35,7 +35,7 @@ public class Speaker extends Service {
     static final int BACKLOG_KEEP_FRAMES = 4; // keep latest 160ms after drain
     static final int VAD_WIN = 512;
     static final float DUCK_GAIN = 0.18f;
-    static final long MUSIC_FOLLOWUP_MS = 10000L;
+    static final long FOLLOWUP_MS = 10000L;
 
     final Handler handler = new Handler(Looper.getMainLooper());
     final ExecutorService speech = Executors.newSingleThreadExecutor();
@@ -581,8 +581,8 @@ public class Speaker extends Service {
                                     if (speaking || (musicOn && !paused && !held)) bargeIns++;
                                     reportMic();
                                     stopSpeech(); ducking = true; gateMusic(true); mutedUntil = 0;
-                                    // Preserve opening words before server "awake" arrives, capped to 5s.
-                                    until = now() + 5000;
+                                    // Keep mic window open while gateway finishes MOSS handshake in parallel.
+                                    until = now() + 12000;
                                     set4MicWake(1);
                                     if (send("wake")) {
                                         if (!fullDuplex) beepWake();
@@ -710,6 +710,9 @@ public class Speaker extends Service {
                 break;
             }
             case "voice.exit":
+                if (e.optBoolean("immediate", false)) {
+                    stopSpeech();
+                }
                 until = 0;
                 set4MicWake(0);
                 requestKwsReset();
@@ -802,20 +805,17 @@ public class Speaker extends Service {
         }
         if (gen != speechId) return;
         releaseSpeechTrack();
-        mutedUntil = now() + 320;
+        // 4mic-aec has hardware echo cancellation: zero post-speech deaf gap so follow-ups never clip.
+        mutedUntil = canDuckMusic() ? 0 : now() + 320;
         refEcho.reset();
         ducking = false;
         speaking = false;
         gateMusic(false);
         if (until > 0) {
-            if (musicOn && !paused) {
-                if (canDuckMusic()) {
-                    until = now() + MUSIC_FOLLOWUP_MS;
-                } else {
-                    until = 0; set4MicWake(0); requestKwsReset(); send("sleep");
-                }
+            if (musicOn && !paused && !canDuckMusic()) {
+                until = 0; set4MicWake(0); requestKwsReset(); send("sleep");
             } else {
-                until = now() + 16000;
+                until = now() + FOLLOWUP_MS;
             }
         }
         WebSocket ws = socket;

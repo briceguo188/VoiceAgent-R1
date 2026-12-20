@@ -199,11 +199,35 @@ class MossClientAndBridgeTests(unittest.IsolatedAsyncioTestCase):
         bridge.client.report_playback_completed.assert_awaited_once_with("r1", "t1")
         sess._finish_deferred_sleep.assert_called_once()
 
-        # Local safe tool execution
+        # Local safe tool execution (including r1_exit)
         self.assertIn("已调节音量", await bridge._execute_local_tool("r1_volume", {"mode": "absolute", "value": 40}))
         sess.emit.assert_any_await("volume", mode="absolute", value=40)
         self.assertIn("本地音乐", await bridge._execute_local_tool("r1_music", {"action": "play"}))
         self.assertRegex(await bridge._execute_local_tool("r1_time", {}), r"\d{4}-\d{2}-\d{2}")
+        self.assertIn("待机", await bridge._execute_local_tool("r1_exit", {}))
+        sess.emit.assert_any_await("voice.exit", reason="tool_exit", immediate=False)
+
+        # Chunk-level partial stop reporting on response.audio.stop
+        bridge.client.report_chunk_completed.reset_mock()
+        bridge.client.report_playback_stopped.reset_mock()
+        await bridge._on_audio("r2", "t2", "c1", 200.0, b"\x00" * 9600)
+        await bridge._on_audio("r2", "t2", "c2", 300.0, b"\x00" * 14400)
+        bridge._active_audio_start_mono -= 0.28  # 280ms elapsed -> c1 completed, 80ms into c2
+        await bridge._on_event("response.audio.stop", {"run_id": "r2", "turn_id": "t2", "reason": "barge_in"})
+        bridge.client.report_chunk_completed.assert_awaited_once_with("r2", "t2", "c1")
+        stop_args = bridge.client.report_playback_stopped.await_args
+        self.assertEqual(stop_args.args[:2], ("r2", "t2"))
+        self.assertGreaterEqual(stop_args.args[2], 50)
+        self.assertLessEqual(stop_args.args[2], 150)
+
+        # no_response after fresh wake keeps physical R1 awake instead of dropping silently
+        sess.until = 0
+        sess.emit.reset_mock()
+        bridge.on_wake_rearmed()
+        await bridge._on_event("turn.completed", {"outcome": "no_response"})
+        sess.emit.assert_any_await("music.duck", duck=False)
+        sess.emit.assert_any_await("awake", force=True)
+        self.assertGreater(sess.until, 0)
         await bridge.close()
 
 

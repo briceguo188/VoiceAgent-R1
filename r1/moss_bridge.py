@@ -62,6 +62,13 @@ def local_tools_schema() -> list[dict[str, Any]]:
             "execution_mode": "sync",
             "parameters": {"type": "object", "properties": {}},
         },
+        {
+            "type": "function",
+            "name": "r1_exit",
+            "description": "当用户明确要求退下、再见、拜拜或结束本次语音对话时调用，让音箱播完告别语后自动收麦回待机。",
+            "execution_mode": "sync",
+            "parameters": {"type": "object", "properties": {}},
+        },
     ]
 
 
@@ -97,6 +104,9 @@ class MossBridge:
         self._active_audio_start_mono = 0.0
         self._active_total_audio_ms = 0.0
         self._active_stream_done = False
+        self._active_chunks: list[tuple[str, float]] = []
+        self._acked_chunks: set[str] = set()
+        self._wake_turn_replied = False
 
         self._draining_play_id = ""
         self._draining_run_id = ""
@@ -125,6 +135,9 @@ class MossBridge:
             return True
         return False
 
+    def on_wake_rearmed(self) -> None:
+        self._wake_turn_replied = False
+
     def _estimate_played_audio_ms(self) -> int:
         if not self._active_audio_started or self._active_audio_start_mono <= 0.0:
             return 0
@@ -132,6 +145,28 @@ class MossBridge:
         if self._active_total_audio_ms > 0.0:
             return max(0, int(min(elapsed_ms, self._active_total_audio_ms)))
         return max(0, int(elapsed_ms))
+
+    async def _flush_completed_chunks_and_partial_ms(self, run_id: str, turn_id: str) -> int:
+        """MOSS-Live 1.1 spec: ack completed chunks first, then report only the unfinished chunk's played_audio_ms."""
+        total_played_ms = float(self._estimate_played_audio_ms())
+        if total_played_ms <= 0.0:
+            return 0
+        if not self._active_chunks:
+            return int(round(total_played_ms))
+        cum_ms = 0.0
+        partial_ms = 0
+        for cid, dur_ms in list(self._active_chunks):
+            chunk_dur = max(0.0, float(dur_ms))
+            chunk_end = cum_ms + chunk_dur
+            if total_played_ms >= chunk_end:
+                if cid and cid not in self._acked_chunks and self.client and self.client.connected and run_id and turn_id:
+                    self._acked_chunks.add(cid)
+                    await self.client.report_chunk_completed(run_id, turn_id, cid)
+                cum_ms = chunk_end
+            else:
+                partial_ms = int(round(max(0.0, min(chunk_dur, total_played_ms - cum_ms))))
+                break
+        return partial_ms
 
     async def start(self) -> dict[str, Any]:
         if self.started and self.client and self.client.connected:
@@ -212,16 +247,16 @@ class MossBridge:
             self._drain_timer_task.cancel()
         run_id = self._active_run_id or self._draining_run_id
         turn_id = self._active_turn_id or self._draining_turn_id
-        played = self._estimate_played_audio_ms()
         had_play = bool(self._active_play_id or self._draining_play_id)
-        self._clear_active_playback()
-        self._clear_draining_playback()
         if had_play and not self.session.ws.closed:
             await self.session.emit("speech.cancel", reason=reason)
         if self.client and self.client.connected and run_id:
             await self.client.cancel_response(run_id=run_id)
             if turn_id:
+                played = await self._flush_completed_chunks_and_partial_ms(run_id, turn_id)
                 await self.client.report_playback_stopped(run_id, turn_id, played, reason=reason)
+        self._clear_active_playback()
+        self._clear_draining_playback()
 
     async def _report_playback_completed_once(self, run_id: str, turn_id: str) -> None:
         key = (run_id, turn_id)
@@ -239,6 +274,8 @@ class MossBridge:
         self._active_audio_start_mono = 0.0
         self._active_total_audio_ms = 0.0
         self._active_stream_done = False
+        self._active_chunks.clear()
+        self._acked_chunks.clear()
 
     def _clear_draining_playback(self) -> None:
         self._draining_play_id = ""
@@ -296,17 +333,19 @@ class MossBridge:
             self._active_audio_start_mono = time.monotonic()
             self._active_total_audio_ms = 0.0
             self._active_stream_done = False
+            self._active_chunks.clear()
+            self._acked_chunks.clear()
             await self.session.emit("speech.start", play_id=self._active_play_id)
 
         dur = duration_ms if duration_ms > 0 else (len(pcm) / PCM_BYTES_PER_MS_24K)
         self._active_total_audio_ms += dur
+        if chunk_id:
+            self._active_chunks.append((chunk_id, dur))
         for offset in range(0, len(pcm), 8192):
             if self.session.ws.closed:
                 return
             await self.session.ws.send_bytes(pcm[offset:offset + 8192])
             await asyncio.sleep(0)
-        if self.client and self.client.connected and chunk_id:
-            await self.client.report_chunk_completed(run_id, turn_id, chunk_id)
 
     async def _on_event(self, action: str, data: dict[str, Any]) -> None:
         if action in ("input.speech.started", "user.speech_started"):
@@ -328,15 +367,48 @@ class MossBridge:
                 await self.session.emit("input.finalized", text=text)
             return
 
+        if action == "turn.completed":
+            outcome = str(data.get("outcome") or "")
+            if outcome == "no_response":
+                if not self.session.browser and not self._active_run_id and not self._tool_tasks and not self.session.ws.closed:
+                    await self.session.emit("music.duck", duck=False)
+                    if not self._wake_turn_replied:
+                        self.session.until = max(self.session.until, time.monotonic() + 13)
+                        await self.session.emit("awake", force=True)
+                if self.session.browser:
+                    await self.session.emit("moss.state", state="idle", outcome="no_response")
+            return
+
         if action == "response.created":
             rid = str(data.get("run_id") or "")
             tid = str(data.get("turn_id") or "")
+            self._wake_turn_replied = True
             if rid:
                 self._active_run_id = rid
             if tid:
                 self._active_turn_id = tid
             if self.session.browser:
                 await self.session.emit("moss.state", state="thinking")
+            return
+
+        if action == "response.audio.stop":
+            rid = str(data.get("run_id") or "")
+            if rid and self._active_run_id and rid != self._active_run_id:
+                return
+            eff_rid = rid or self._active_run_id
+            eff_tid = str(data.get("turn_id") or self._active_turn_id or "")
+            reason = str(data.get("reason") or "barge_in")
+            if self._drain_timer_task and not self._drain_timer_task.done():
+                self._drain_timer_task.cancel()
+            if not self.session.ws.closed:
+                await self.session.emit("speech.cancel", reason=reason)
+            if self.client and self.client.connected and eff_rid and eff_tid:
+                played_ms = await self._flush_completed_chunks_and_partial_ms(eff_rid, eff_tid)
+                await self.client.report_playback_stopped(eff_rid, eff_tid, played_ms, reason=reason)
+            self._clear_active_playback()
+            self._clear_draining_playback()
+            self._active_run_id = ""
+            self._active_turn_id = ""
             return
 
         if action in ("response.text.delta", "response.output_text.delta"):
@@ -365,6 +437,11 @@ class MossBridge:
                 if not self.session.ws.closed:
                     await self.session.emit("speech.stream_done", play_id=pid)
                 if status == "completed":
+                    if self.client and self.client.connected and eff_rid and eff_tid:
+                        for cid, _ in list(self._active_chunks):
+                            if cid and cid not in self._acked_chunks:
+                                self._acked_chunks.add(cid)
+                                await self.client.report_chunk_completed(eff_rid, eff_tid, cid)
                     self._draining_play_id = pid
                     self._draining_run_id = eff_rid
                     self._draining_turn_id = eff_tid
@@ -403,6 +480,7 @@ class MossBridge:
         raw_args = data.get("arguments")
         if not call_id or not name or not self.client:
             return
+        self._wake_turn_replied = True
         self._pending_tools += 1
         try:
             args = json.loads(raw_args) if isinstance(raw_args, str) and raw_args.strip() else (raw_args or {})
@@ -452,6 +530,11 @@ class MossBridge:
                 await self.session.emit("music.control", action=mapped)
                 return f"已执行音乐控制：{mapped}。"
             return "不支持的音乐控制动作。"
+        if name == "r1_exit":
+            if not self.session.browser and not self.session.ws.closed:
+                self.session._sleep_pending = True
+                await self.session.emit("voice.exit", reason="tool_exit", immediate=False)
+            return "好的，播完告别语后我会回到待机状态。"
         return f"未知工具：{name}"
 
     async def close(self, reason: str = "close") -> dict[str, Any]:
