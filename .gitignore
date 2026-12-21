@@ -11,8 +11,10 @@
 !*.html
 !*.svg
 !.gitignore
+!.env.example
 !LICENSE
 !requirements.txt
+!deploy/systemd/*.example
 !r1/AndroidManifest.xml
 !r1/keywords.txt
 !r1/console/LICENSE-lucide.txt

@@ -1,0 +1,18 @@
+[Unit]
+Description=Phicomm R1 4-mic hardware AEC audio reader
+After=network-online.target voice-r1.service
+
+[Service]
+Type=simple
+User=<USER>
+WorkingDirectory=/opt/voiceagent-r1
+Environment=ADB=/usr/bin/adb
+Environment=R1_DEVICE=<R1_IP>:5555
+ExecStart=/bin/sh /opt/voiceagent-r1/r1/array-start.sh
+Restart=always
+RestartSec=10
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

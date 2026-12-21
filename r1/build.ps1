@@ -24,19 +24,21 @@ $model = 'sherpa-onnx-kws-zipformer-wenetspeech-3.3M-2024-01-01'
 Get-R1Library "$repo/com/squareup/okhttp3/okhttp/3.12.13/okhttp-3.12.13.jar" 508234E024EF7E270AB1A6D5B356F5B98E786511239CA986D684FD1E2CF7BC82
 Get-R1Library "$repo/com/squareup/okio/okio/1.17.5/okio-1.17.5.jar" 19A7FF48D86D3CF4497F7F250FBF295F430C13A528DD5B7B203F821802B886AD
 Get-R1Library "$repo/org/jetbrains/kotlin/kotlin-stdlib/1.9.24/kotlin-stdlib-1.9.24.jar" 858B902696DA9CF585AB9D98FFC1C2712269828354DFE9107E3711B084A36468
-Get-R1Library "$release/v1.12.23/sherpa-onnx-1.12.23.aar" 67AA920E08C6FB6D784009AE8C58F8A151C59041BDF77FD90BBBE56EB9522975
+# The shared ONNX Runtime in the regular AAR targets API 27. Stock R1 (Android 5.1 / API 22) needs the API 21 static JNI build.
+Get-R1Library "$release/v1.12.23/sherpa-onnx-static-link-onnxruntime-1.12.23.aar" A051BBB75282302F9B2703001232A4A24A8BADD5D42CE2E387FD5FCACB1F7960
 Get-R1Library "$release/kws-models/$model.tar.bz2" B2F7C89690DC8CE4C6ED6AFEAB7CD800C36AD1421FB6B6302B4A4B194CF7F35F
-tar.exe -xf sherpa-onnx-1.12.23.aar
+$vadSha = '9E2449E1087496D8D4CABA907F23E0BD3F78D91FA552479BB9C23AC09CBB1FD6'
+if (!(Test-Path 'silero_vad.onnx') -and (Test-Path '../../../models/silero_vad.onnx')) {
+    if ((Get-FileHash '../../../models/silero_vad.onnx').Hash -eq $vadSha) {
+        Copy-Item -LiteralPath '../../../models/silero_vad.onnx' -Destination 'silero_vad.onnx'
+    }
+}
+Get-R1Library "$release/asr-models/silero_vad.onnx" $vadSha
+tar.exe -xf sherpa-onnx-static-link-onnxruntime-1.12.23.aar classes.jar jni/armeabi-v7a/libsherpa-onnx-jni.so
 tar.exe -xf "$model.tar.bz2"
 foreach($m in 'encoder','decoder','joiner') { Copy-Item "$model/$m-epoch-12-avg-2-chunk-16-left-64.int8.onnx" "../assets/$m.onnx" }
-Copy-Item "$model/tokens.txt",../../keywords.txt,../../../private/gateway.pem,../../../private/host.txt ../assets
-if (Test-Path ../../../models/silero_vad.onnx) {
-    Copy-Item ../../../models/silero_vad.onnx ../assets/silero_vad.onnx
-    Write-Output 'Bundled optional silero_vad.onnx for VAD-gated wake detection.'
-} else {
-    Write-Output 'Note: models/silero_vad.onnx not found; APK will use always-on KWS.'
-}
-Copy-Item jni/armeabi-v7a/libonnxruntime.so,jni/armeabi-v7a/libsherpa-onnx-jni.so ../lib/armeabi-v7a
+Copy-Item "$model/tokens.txt",'silero_vad.onnx',../../keywords.txt,../../../private/gateway.pem,../../../private/host.txt ../assets
+Copy-Item jni/armeabi-v7a/libsherpa-onnx-jni.so ../lib/armeabi-v7a
 $jars = (Get-Item classes.jar,kotlin-stdlib-1.9.24.jar,okhttp-3.12.13.jar,okio-1.17.5.jar).FullName
 Set-Location ..
 & "$jdk/javac.exe" -encoding UTF-8 -source 8 -target 8 -bootclasspath "$tools/core-lambda-stubs.jar;$android" -classpath ($jars -join ';') -d classes ../Boot.java ../Speaker.java ../RefEcho.java ../ArrayRecorder.java ../Uni4micHalJNI.java

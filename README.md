@@ -42,6 +42,40 @@ python r1_server.py
    - **传统串联**：点「连接模拟器」，输入文字点「核对并发送」即可测试本地回声或流式 SSE 对话；配置 SenseVoice 后支持麦克风转写草稿。
    - **MOSS Live 全双工**：配置 `MOSS_API_KEY` 后切换到「MOSS Live 全双工」标签，点击「启动 MOSS Live」，即可使用浏览器麦克风（或直接打字）体验实时全双工对话、随时插话打断、切换音色与接话灵敏度。
 
+## 斐讯 R1 真机部署
+
+面向已配网并开启 ADB 调试的实体斐讯 R1（Android 5.1 / API 22，`armeabi-v7a`），**无需刷机**，独立安装 APK 并与局域网网关加密配对：
+
+1. **初始化网关（电脑或 NAS）**：用网关的局域网私有 IPv4 生成自签名证书与独立令牌。`r1_server.py` 仅读取进程环境变量（不会自动加载 `.env`）：Linux / NAS 可复制 `.env.example` 为 `.env` 配合 `deploy/systemd/voice-r1.service.example` 开机自启；手动前台启动则先导入 `.env`（或用 PowerShell 设置 `$env:...`）：
+
+   ```sh
+   python setup_r1.py --bind <网关私有IPv4>
+   # 若已按 .env.example 配置了 .env，手动前台启动前先导入：
+   # set -a; . ./.env; set +a
+   python r1_server.py
+   ```
+
+2. **构建并安装 R1 客户端 APK（Windows PowerShell 7.3+）**：构建脚本使用兼容 Android 5.1 的静态 ONNX Runtime JNI 并自动校验 `silero_vad.onnx`；安装脚本支持直接传音箱 IP（自动补 `:5555` 连接），遇到 3448 原厂 `adbd` 拦截 `adb install` 时自动回退 `adb push` + `sh` 安装，并完成 RSA-OAEP 加密配对：
+
+   ```powershell
+   ./r1/build.ps1
+   ./r1/install.ps1 -Serial '<音箱IP或ADB序列号>'
+   ```
+
+3. **禁用原厂语音助手以释放麦克风（可逆，不刷机）**：原厂助手会独占 `RECORD_AUDIO` 导致 `mic busy` / `silent mic` 并在重启后复活，使用 `pm hide` 隐藏（保留系统桌面、配网与播放器，随时可用 `pm unhide` 恢复）：
+
+   ```sh
+   adb -s <音箱IP>:5555 shell /system/bin/pm hide com.phicomm.speaker.device
+   ```
+
+4. **启用硬件 4 麦 AEC 与全双工抢话打断（推荐）**：在网关机运行辅助脚本，或部署 `deploy/systemd/voice-r1-array.service.example` 常驻守护，拉起原厂 4 麦阵列采集进程（确认 `mic=4mic-aec duplex=true`）：
+
+   ```sh
+   ./r1/array-start.sh <音箱IP>:5555
+   ```
+
+完整的构建环境要求、3448 固件实机排障、Android 5.1 单 TCP ADB 连接限制与 NAS `systemd` 部署步骤，见 **[斐讯 R1 真机与 NAS 部署指南](docs/DEVICE.md)**。
+
 ## 按需启用外部能力（全部经环境变量显式开启）
 
 默认不访问任何外部推理服务。所有远程地址强制要求 HTTPS / WSS（仅本机回环地址允许 HTTP / WS）。
@@ -92,6 +126,7 @@ python -m unittest discover -s tests -v
 - `r1/tts.py`：Markdown 清洗、流式断句、Edge TTS 与 OpenAI 兼容 `/v1/audio/speech`
 - `r1/moss_client.py`、`r1/moss_bridge.py`：MOSS-Live-1.1 全双工客户端与音箱/模拟器桥接层
 - `r1/dashboard.py`、`r1/console/`：管理控制台 API、双引擎切换 UI 与 3D 浏览器模拟器
-- `r1/Speaker.java`、`r1/RefEcho.java`、`r1/ArrayRecorder.java`、`r1/Uni4micHalJNI.java`、`r1/array-start.sh`：R1 Android v2.0 客户端与可选 4 麦硬件 AEC 辅助脚本
+- `r1/Speaker.java`、`r1/RefEcho.java`、`r1/ArrayRecorder.java`、`r1/Uni4micHalJNI.java`、`r1/build.ps1`、`r1/install.ps1`、`r1/array-start.sh`：R1 Android 5.1 客户端源码、静态 JNI 构建脚本、3448 兼容安装/配对脚本与 4 麦硬件 AEC 辅助脚本
+- `.env.example`、`deploy/systemd/voice-r1.service.example`、`deploy/systemd/voice-r1-array.service.example`、`docs/DEVICE.md`：环境变量模板、Linux/NAS `systemd` 守护单元模板与真机部署指南
 
 本项目为非官方社区项目，代码采用 [MIT](LICENSE)；第三方组件、模型与宣传短片的许可边界见 [NOTICE.md](NOTICE.md)。

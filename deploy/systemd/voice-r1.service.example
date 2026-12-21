@@ -1,0 +1,20 @@
+[Unit]
+Description=VoiceAgent R1 Gateway
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=<USER>
+WorkingDirectory=/opt/voiceagent-r1
+EnvironmentFile=-/opt/voiceagent-r1/.env
+ExecStart=/opt/voiceagent-r1/.venv/bin/python r1_server.py
+Restart=on-failure
+RestartSec=5
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target
