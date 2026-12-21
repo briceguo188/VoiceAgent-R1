@@ -18,7 +18,7 @@ from r1.denoiser import (
     normalize_denoise_mode,
     normalize_denoise_model,
 )
-from r1.session import Runtime, Session
+from r1.session import DEFAULT_SPEAKING_GAIN, Runtime, Session, normalize_speaking_gain
 
 
 def _pcm_frame(samples_f32: np.ndarray) -> bytes:
@@ -47,6 +47,32 @@ class DenoiserUnitTests(unittest.TestCase):
         self.assertTrue(valid("music_denoise_model", "dpdfnet4"))
         self.assertTrue(valid("music_denoise_model", "gtcrn"))
         self.assertFalse(valid("music_denoise_model", "invalid"))
+
+        self.assertTrue(valid("r1_speaking_gain", 1.5))
+        self.assertTrue(valid("r1_speaking_gain", 3.2))
+        self.assertTrue(valid("r1_speaking_gain", 5.0))
+        self.assertFalse(valid("r1_speaking_gain", 1.4))
+        self.assertFalse(valid("r1_speaking_gain", 5.1))
+        self.assertFalse(valid("r1_speaking_gain", True))
+        self.assertFalse(valid("r1_speaking_gain", float("nan")))
+        self.assertFalse(valid("r1_speaking_gain", float("inf")))
+
+        self.assertEqual(normalize_speaking_gain(3.5), 3.5)
+        self.assertEqual(normalize_speaking_gain(0.5), 1.5)
+        self.assertEqual(normalize_speaking_gain(9.0), 5.0)
+        self.assertEqual(normalize_speaking_gain(float("nan")), DEFAULT_SPEAKING_GAIN)
+        self.assertEqual(normalize_speaking_gain(float("inf")), DEFAULT_SPEAKING_GAIN)
+        self.assertEqual(normalize_speaking_gain(True), DEFAULT_SPEAKING_GAIN)
+        self.assertEqual(normalize_speaking_gain("bad"), DEFAULT_SPEAKING_GAIN)
+
+    def test_denoiser_post_gain_constants_tuned_for_soft_speech(self):
+        self.assertEqual(MusicSpeechDenoiser.PRE_GAIN_TARGET, 2.0)
+        self.assertEqual(MusicSpeechDenoiser.PRE_GAIN_MAX, 2.2)
+        self.assertEqual(MusicSpeechDenoiser.POST_GAIN_IDLE_TARGET, 1.2)
+        self.assertEqual(MusicSpeechDenoiser.POST_SPEECH_GATE_PEAK, 200.0)
+        self.assertEqual(MusicSpeechDenoiser.POST_GAIN_INIT, 1.6)
+        self.assertEqual(MusicSpeechDenoiser.POST_GAIN_SPEECH_TARGET, 2.1)
+        self.assertEqual(MusicSpeechDenoiser.POST_GAIN_MAX, 2.4)
 
     def test_missing_model_graceful_fallback_and_conservative_gain(self):
         with tempfile.TemporaryDirectory() as td:
@@ -153,12 +179,25 @@ class DenoiserSessionTests(unittest.IsolatedAsyncioTestCase):
                 frame = _pcm_frame(np.full(640, 0.01, dtype=np.float32))
                 self.assertFalse(sess._assistant_playing_audio())
 
-                # During TTS playback, gain attacks smoothly from 5.0 toward 2.2
+                # During TTS playback, gain attacks smoothly from 5.0 toward default r1_speaking_gain (3.2)
                 sess.moss._active_audio_started = True
                 for _ in range(5):
                     await sess.frame(frame)
-                self.assertLess(sess.array_gain, 2.6)
-                self.assertGreater(sess.array_gain, 2.2)
+                self.assertLess(sess.array_gain, 3.5)
+                self.assertGreater(sess.array_gain, 3.2)
+
+                # Custom r1_speaking_gain is honored (clamped [1.5, 5.0])
+                rt.settings["r1_speaking_gain"] = 3.6
+                for _ in range(8):
+                    await sess.frame(frame)
+                self.assertGreater(sess.array_gain, 3.5)
+                self.assertLessEqual(sess.array_gain, 3.65)
+
+                # Reset back to default 3.2 for tail & fast recovery checks
+                rt.settings["r1_speaking_gain"] = 3.2
+                for _ in range(10):
+                    await sess.frame(frame)
+                self.assertLess(sess.array_gain, 3.25)
 
                 # Post-TTS 280ms tail keeps protection active
                 sess.moss._active_audio_started = False
@@ -167,18 +206,25 @@ class DenoiserSessionTests(unittest.IsolatedAsyncioTestCase):
                 await sess.frame(frame)
                 self.assertLessEqual(sess.array_gain, prev_gain)
 
-                # Once tail expires, gain recovers toward 5.0
+                # Once tail expires and gain < 4.0, fast-recovery uses 0.20 step capped at 4.0
                 sess._last_tts_end_mono = time.monotonic() - 0.40
-                prev_gain = sess.array_gain
+                sess.array_gain = 3.2
                 await sess.frame(frame)
-                self.assertGreater(sess.array_gain, prev_gain)
+                self.assertAlmostEqual(sess.array_gain, 3.2 + 0.20 * (5.0 - 3.2), places=5)
+                for _ in range(2):
+                    await sess.frame(frame)
+                self.assertAlmostEqual(sess.array_gain, 4.0, places=5)
+
+                # Above 4.0, switches back to gentle 0.04/frame climb toward 5.0
+                await sess.frame(frame)
+                self.assertAlmostEqual(sess.array_gain, 4.0 + 0.04 * (5.0 - 4.0), places=5)
 
                 # Rollback mode "off" strictly preserves legacy 5.0 ramp
                 sess.moss._active_audio_started = True
-                sess.array_gain = 4.5
+                sess.array_gain = 3.5
                 rt.settings["music_denoise"] = "off"
                 await sess.frame(frame)
-                self.assertGreater(sess.array_gain, 4.5)
+                self.assertAlmostEqual(sess.array_gain, 3.5 + 0.04 * (5.0 - 3.5), places=5)
             finally:
                 sess.denoiser.close()
 

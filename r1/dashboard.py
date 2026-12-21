@@ -23,7 +23,12 @@ PUBLIC = {"index.html", "app.css", "app.js", "icons.svg", "speaker.svg",
 VOICES = [{"id": "zh-CN-XiaoxiaoNeural", "name": "晓晓"},
           {"id": "zh-CN-YunxiNeural", "name": "云希"},
           {"id": "zh-CN-XiaoyiNeural", "name": "晓伊"}]
-RANGES = {"vad_threshold": (.1, .95), "vad_silence_s": (.2, 2.5), "speaker_threshold": (.1, .99)}
+RANGES = {
+    "vad_threshold": (.1, .95),
+    "vad_silence_s": (.2, 2.5),
+    "speaker_threshold": (.1, .99),
+    "r1_speaking_gain": (1.5, 5.0),
+}
 _VOICE_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
 

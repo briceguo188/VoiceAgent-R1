@@ -68,13 +68,13 @@ class MusicSpeechDenoiser:
     PRE_GAIN_MIN = 0.25
     PRE_GAIN_HEADROOM = 29000.0
 
-    POST_GAIN_INIT = 1.35
+    POST_GAIN_INIT = 1.6
     POST_GAIN_IDLE_TARGET = 1.2
-    POST_GAIN_SPEECH_TARGET = 1.85
-    POST_GAIN_MAX = 2.2
+    POST_GAIN_SPEECH_TARGET = 2.1
+    POST_GAIN_MAX = 2.4
     POST_GAIN_MIN = 1.0
     POST_GAIN_HEADROOM = 26000.0
-    POST_SPEECH_GATE_PEAK = 350.0  # ~ -39 dBFS after denoising
+    POST_SPEECH_GATE_PEAK = 200.0  # ~ -44 dBFS after denoising
 
     def __init__(
         self,

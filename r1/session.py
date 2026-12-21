@@ -1,6 +1,7 @@
 """Shared R1 and simulator protocol supporting dual engines: Traditional SSE and MOSS-Live-1.1."""
 import asyncio
 import json
+import math
 import re
 import secrets
 import time
@@ -22,6 +23,21 @@ _MUSIC_CMD_MAP = {
     "上一首": "previous",
     "停止播放": "stop", "停止音乐": "stop",
 }
+
+
+DEFAULT_SPEAKING_GAIN = 3.2
+
+
+def normalize_speaking_gain(value, fallback: float = DEFAULT_SPEAKING_GAIN) -> float:
+    if isinstance(value, bool):
+        return fallback
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return fallback
+    if not math.isfinite(num):
+        return fallback
+    return max(1.5, min(5.0, num))
 
 
 class Runtime:
@@ -68,6 +84,7 @@ class Runtime:
             "moss_scenario_preset": "normal",
             "music_denoise": DEFAULT_DENOISE_MODE,
             "music_denoise_model": DEFAULT_DENOISE_MODEL,
+            "r1_speaking_gain": DEFAULT_SPEAKING_GAIN,
         }
 
     @property
@@ -429,7 +446,11 @@ class Session:
         peak = int(max(abs(int(block.min())), abs(int(block.max()))))
         ceiling = 29000 / max(1, peak)
         if tts_protect and self._assistant_playing_audio():
-            self.array_gain = min(ceiling, self.array_gain + 0.35 * (2.2 - self.array_gain))
+            spk_gain = normalize_speaking_gain(self.rt.settings.get("r1_speaking_gain", DEFAULT_SPEAKING_GAIN))
+            self.array_gain = min(ceiling, self.array_gain + 0.35 * (spk_gain - self.array_gain))
+        elif tts_protect and self.array_gain < 4.0:
+            # Fast recovery out of speaking attenuation back to 4.0x, then gentle climb to 5.0x.
+            self.array_gain = min(ceiling, min(4.0, self.array_gain + 0.20 * (5.0 - self.array_gain)))
         else:
             self.array_gain = min(ceiling, self.array_gain + 0.04 * (5.0 - self.array_gain))
         return (block.astype(np.float32) * self.array_gain).astype("<i2").tobytes()

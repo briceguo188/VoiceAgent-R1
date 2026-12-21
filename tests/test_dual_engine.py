@@ -13,8 +13,8 @@ from unittest.mock import AsyncMock, Mock, patch
 from aiohttp import ClientSession, CookieJar, web
 
 from r1.audio import Models
-from r1.moss_bridge import MossBridge
-from r1.moss_client import MossLiveClient, MossSessionConfig
+from r1.moss_bridge import PREBUFFER_MAX_FRAMES, MossBridge
+from r1.moss_client import MossLiveClient, MossSessionConfig, _parse_retry_after
 from r1.session import Runtime
 from r1.tts import pop_ready_clause, split_clauses, strip_markdown_for_speech
 from r1_server import application, configured_runtime
@@ -230,6 +230,125 @@ class MossClientAndBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(sess.until, 0)
         await bridge.close()
 
+    async def test_client_429_four_retries_and_retry_after_parsing(self):
+        class _ExcWithHeaders(Exception):
+            def __init__(self, status_code, retry_after=None):
+                super().__init__(f"HTTP {status_code}")
+                hdrs = {} if retry_after is None else {"Retry-After": retry_after}
+                self.response = SimpleNamespace(status_code=status_code, headers=hdrs)
+
+        self.assertEqual(_parse_retry_after(_ExcWithHeaders(429, "1.5")), 1.5)
+        self.assertEqual(_parse_retry_after(_ExcWithHeaders(429, "0.01")), 0.2)
+        self.assertEqual(_parse_retry_after(_ExcWithHeaders(429, "99")), 4.0)
+        self.assertIsNone(_parse_retry_after(_ExcWithHeaders(429, "nan")))
+        self.assertIsNone(_parse_retry_after(_ExcWithHeaders(429, "inf")))
+        self.assertIsNone(_parse_retry_after(_ExcWithHeaders(429, "bad")))
+
+        def responder(msg):
+            act = msg.get("action")
+            if act == "attach_session":
+                return [json.dumps({"action": "session_attached", "data": {"session_id": "s-retry", "actual_model_id": "moss-live-1.1", "delegation": "none"}})]
+            if act == "change_voice":
+                return [json.dumps({"action": "voice_changed", "data": {}})]
+            if act == "media.configure":
+                return [json.dumps({"action": "media.configured", "data": {"output_audio": {"sample_rate": 24000}}})]
+            if act == "session.update":
+                return [json.dumps({"action": "session.updated", "data": {}})]
+            if act == "session.close":
+                return [json.dumps({"action": "session.closed", "data": {}})]
+            return []
+
+        fake_ws = _FakeWebSocket(responder)
+        attempts = {"n": 0}
+        sleeps = []
+
+        async def fake_connect(*args, **kwargs):
+            attempts["n"] += 1
+            if attempts["n"] <= 4:
+                if attempts["n"] == 2:
+                    raise _ExcWithHeaders(429, "2.25")
+                raise _ExcWithHeaders(429)
+            return fake_ws
+
+        async def fake_sleep(delay):
+            sleeps.append(delay)
+
+        client = MossLiveClient(MossSessionConfig(api_key="test-key"))
+        with patch("r1.moss_client.websockets.connect", side_effect=fake_connect), \
+             patch("r1.moss_client.asyncio.sleep", side_effect=fake_sleep):
+            info = await client.connect()
+        self.assertEqual(info["session_id"], "s-retry")
+        self.assertEqual(attempts["n"], 5)
+        self.assertEqual(len(sleeps), 4)
+        self.assertEqual(sleeps[1], 2.25)
+        await client.close()
+
+    async def test_bridge_prebuffer_125_early_drain_cancel_dedup_and_exit_sleep(self):
+        sess = SimpleNamespace(
+            browser=False,
+            _sleep_pending=True,
+            _finish_deferred_sleep=Mock(),
+            ws=SimpleNamespace(closed=False, send_bytes=AsyncMock()),
+            emit=AsyncMock(),
+        )
+        rt = SimpleNamespace(settings={"moss_voice_id": "v1", "moss_scenario_preset": "normal"}, tracks={}, moss_key="k", moss_ws_base="wss://api.mosi.cn")
+        bridge = MossBridge(sess, rt)
+        self.assertEqual(PREBUFFER_MAX_FRAMES, 125)
+
+        # Prebuffer retains up to 125 frames while starting
+        bridge.starting = True
+        for i in range(130):
+            await bridge.handle_pcm_frame(i.to_bytes(2, "little"))
+        self.assertEqual(len(bridge._prebuffer), 125)
+        self.assertEqual(bridge._prebuffer[0], (5).to_bytes(2, "little"))
+
+        bridge.starting = False
+        bridge.started = True
+        bridge.client = Mock(connected=True, is_call_cancelled=Mock(return_value=False))
+        bridge.client.report_chunk_completed = AsyncMock()
+        bridge.client.report_playback_completed = AsyncMock()
+        bridge.client.report_playback_stopped = AsyncMock()
+        bridge.client.cancel_response = AsyncMock()
+        bridge.client.submit_tool_result = AsyncMock()
+        bridge.client.close = AsyncMock(return_value={})
+
+        # 1) playback.ended arrives BEFORE response.ended -> no phantom 2.5s draining state
+        await bridge._on_audio("r10", "t10", "c1", 400.0, b"\x00" * 4800)
+        await bridge.handle_client_playback_ended("moss-r10-t10")
+        self.assertIn("moss-r10-t10", bridge._client_drained_play_ids)
+        await bridge._on_event("response.ended", {"run_id": "r10", "turn_id": "t10", "status": "completed"})
+        self.assertEqual(bridge._draining_play_id, "")
+        self.assertIsNone(bridge._drain_timer_task)
+        bridge.client.report_playback_completed.assert_awaited_once_with("r10", "t10")
+        sess._finish_deferred_sleep.assert_called_once()
+
+        # 2) interrupt() records cancelled run_id -> late response.audio.stop does NOT double-report
+        bridge.client.report_playback_stopped.reset_mock()
+        await bridge._on_audio("r11", "t11", "c1", 400.0, b"\x00" * 4800)
+        await bridge.interrupt("user_interrupt")
+        bridge.client.report_playback_stopped.assert_awaited_once()
+        await bridge._on_event("response.audio.stop", {"run_id": "r11", "turn_id": "t11", "reason": "barge_in"})
+        bridge.client.report_playback_stopped.assert_awaited_once()
+
+        # 3) r1_exit tool does not leave _last_tool_done_mono blocking deferred sleep
+        sess._sleep_pending = False
+        sess._finish_deferred_sleep.reset_mock()
+        await bridge._handle_tool_call({"call_id": "exit-1", "name": "r1_exit", "arguments": "{}"})
+        self.assertTrue(sess._sleep_pending)
+        self.assertEqual(bridge._last_tool_done_mono, 0.0)
+        self.assertFalse(bridge.has_inflight_activity())
+
+        # 4) non-exit tool schedules followup expiry timer that finishes deferred sleep cleanly
+        sess._sleep_pending = True
+        sess._finish_deferred_sleep.reset_mock()
+        with patch("r1.moss_bridge.asyncio.sleep", new=AsyncMock()):
+            await bridge._handle_tool_call({"call_id": "time-1", "name": "r1_time", "arguments": "{}"})
+            self.assertIsNotNone(bridge._deferred_sleep_timer)
+            bridge._last_tool_done_mono = 0.0
+            await bridge._deferred_sleep_timer
+        sess._finish_deferred_sleep.assert_called_once()
+        await bridge.close()
+
 
 class DualEngineGatewayTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -322,3 +441,20 @@ class DualEngineGatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(stopped["stopped"])
         fake_client.send_audio_pcm16.assert_awaited_once()
         fake_client.send_user_text.assert_awaited_once_with("现在几点")
+
+    async def test_music_stream_disconnect_handled_silently(self):
+        import wave
+        with tempfile.TemporaryDirectory() as td:
+            wav_path = Path(td) / "tone.wav"
+            with wave.open(str(wav_path), "wb") as wf:
+                wf.setparams((2, 2, 44100, 0, "NONE", ""))
+                wf.writeframes(b"\x00\x00" * 44100)
+            self.rt.tracks["k-disc"] = wav_path
+            with patch.object(web.StreamResponse, "write", new=AsyncMock(side_effect=ConnectionResetError("client closed"))):
+                async with self.browser.get(
+                    "/music/k-disc",
+                    headers={"Authorization": "Bearer " + self.pair},
+                    ssl=self.tls,
+                ) as resp:
+                    self.assertEqual(resp.status, 200)
+            self.rt.tracks.pop("k-disc", None)

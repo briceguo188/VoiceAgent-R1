@@ -20,6 +20,7 @@ log = logging.getLogger("voice-r1.moss-bridge")
 
 PCM_BYTES_PER_MS_24K = 48  # 24000 Hz * 2 bytes/sample / 1000 ms
 VALID_SCENARIOS = ("eager", "normal", "cautious")
+PREBUFFER_MAX_FRAMES = 125  # ~5.0s @ 40ms frames to survive MOSS 429 connect retries
 
 
 def local_tools_schema() -> list[dict[str, Any]]:
@@ -95,7 +96,7 @@ class MossBridge:
         self.starting = False
         self.started = False
         self._closing = False
-        self._prebuffer: deque[bytes] = deque(maxlen=64)  # ~2.5s @ 40ms frames
+        self._prebuffer: deque[bytes] = deque(maxlen=PREBUFFER_MAX_FRAMES)
 
         self._active_run_id = ""
         self._active_turn_id = ""
@@ -112,12 +113,15 @@ class MossBridge:
         self._draining_run_id = ""
         self._draining_turn_id = ""
         self._draining_done_event: asyncio.Event | None = None
+        self._client_drained_play_ids: deque[str] = deque(maxlen=64)
+        self._cancelled_run_ids: deque[str] = deque(maxlen=64)
         self._completed_turns: set[tuple[str, str]] = set()
         self._text_buf: dict[str, str] = {}
         self._pending_tools = 0
         self._tool_tasks: set[asyncio.Task] = set()
         self._last_tool_done_mono = 0.0
         self._drain_timer_task: asyncio.Task | None = None
+        self._deferred_sleep_timer: asyncio.Task | None = None
 
     @property
     def session_id(self) -> str:
@@ -245,8 +249,11 @@ class MossBridge:
     async def interrupt(self, reason: str = "interrupted") -> None:
         if self._drain_timer_task and not self._drain_timer_task.done():
             self._drain_timer_task.cancel()
+        self._cancel_deferred_sleep_timer()
         run_id = self._active_run_id or self._draining_run_id
         turn_id = self._active_turn_id or self._draining_turn_id
+        if run_id and run_id not in self._cancelled_run_ids:
+            self._cancelled_run_ids.append(run_id)
         had_play = bool(self._active_play_id or self._draining_play_id)
         if had_play and not self.session.ws.closed:
             await self.session.emit("speech.cancel", reason=reason)
@@ -257,6 +264,8 @@ class MossBridge:
                 await self.client.report_playback_stopped(run_id, turn_id, played, reason=reason)
         self._clear_active_playback()
         self._clear_draining_playback()
+        self._active_run_id = ""
+        self._active_turn_id = ""
         setattr(self.session, "_last_tts_end_mono", 0.0)
 
     async def _report_playback_completed_once(self, run_id: str, turn_id: str) -> None:
@@ -286,13 +295,38 @@ class MossBridge:
             self._draining_done_event.set()
             self._draining_done_event = None
 
+    def _cancel_deferred_sleep_timer(self) -> None:
+        t = self._deferred_sleep_timer
+        self._deferred_sleep_timer = None
+        if t is not None and not t.done():
+            t.cancel()
+
+    def _schedule_followup_expiry_check(self, delay_s: float) -> None:
+        self._cancel_deferred_sleep_timer()
+        if self._closing or delay_s <= 0:
+            return
+
+        async def _wait_and_check() -> None:
+            try:
+                await asyncio.sleep(delay_s + 0.05)
+                if (
+                    not self._closing
+                    and getattr(self.session, "_sleep_pending", False)
+                    and not self.has_inflight_activity()
+                ):
+                    self.session._finish_deferred_sleep()
+            except asyncio.CancelledError:
+                return
+
+        self._deferred_sleep_timer = asyncio.create_task(_wait_and_check())
+
     async def _schedule_drain_fallback(self, play_id: str, run_id: str, turn_id: str, wait_s: float) -> None:
         try:
             await asyncio.sleep(max(2.5, min(wait_s, 6.0)))
         except asyncio.CancelledError:
             return
         if self._draining_play_id == play_id:
-            await self.handle_client_playback_ended(play_id, run_id=run_id, turn_id=turn_id)
+            await self.handle_client_playback_ended(play_id, run_id=run_id, turn_id=turn_id, from_client=False)
 
     async def handle_client_playback_ended(
         self,
@@ -300,9 +334,12 @@ class MossBridge:
         *,
         run_id: str = "",
         turn_id: str = "",
+        from_client: bool = True,
     ) -> None:
         if not play_id:
             return
+        if from_client and play_id not in self._client_drained_play_ids:
+            self._client_drained_play_ids.append(play_id)
         rid = run_id
         tid = turn_id
         if play_id == self._draining_play_id:
@@ -385,6 +422,7 @@ class MossBridge:
             rid = str(data.get("run_id") or "")
             tid = str(data.get("turn_id") or "")
             self._wake_turn_replied = True
+            self._cancel_deferred_sleep_timer()
             if rid:
                 self._active_run_id = rid
             if tid:
@@ -395,6 +433,8 @@ class MossBridge:
 
         if action == "response.audio.stop":
             rid = str(data.get("run_id") or "")
+            if rid and rid in self._cancelled_run_ids:
+                return
             if rid and self._active_run_id and rid != self._active_run_id:
                 return
             eff_rid = rid or self._active_run_id
@@ -433,13 +473,14 @@ class MossBridge:
             if self.session.browser and full_text:
                 await self.session.emit("assistant.done", turn_id=eff_tid, text=full_text)
             status = str(data.get("status") or "completed")
+            already_drained = bool(self._active_play_id and self._active_play_id in self._client_drained_play_ids)
             if self._active_play_id and not self._active_stream_done:
                 pid = self._active_play_id
                 total_ms = self._active_total_audio_ms
                 self._active_stream_done = True
                 if not self.session.ws.closed:
                     await self.session.emit("speech.stream_done", play_id=pid)
-                if status == "completed":
+                if status == "completed" and not already_drained:
                     if self.client and self.client.connected and eff_rid and eff_tid:
                         for cid, _ in list(self._active_chunks):
                             if cid and cid not in self._acked_chunks:
@@ -455,6 +496,13 @@ class MossBridge:
                         self._schedule_drain_fallback(pid, eff_rid, eff_tid, wait_s)
                     )
                 else:
+                    if status == "completed":
+                        if self.client and self.client.connected and eff_rid and eff_tid:
+                            for cid, _ in list(self._active_chunks):
+                                if cid and cid not in self._acked_chunks:
+                                    self._acked_chunks.add(cid)
+                                    await self.client.report_chunk_completed(eff_rid, eff_tid, cid)
+                        await self._report_playback_completed_once(eff_rid, eff_tid)
                     self._clear_active_playback()
             elif status == "completed" and not self._active_play_id:
                 await self._report_playback_completed_once(eff_rid, eff_tid)
@@ -509,7 +557,12 @@ class MossBridge:
                 await self.client.submit_tool_result(call_id, {"report": f"执行失败：{exc}"})
         finally:
             self._pending_tools = max(0, self._pending_tools - 1)
-            self._last_tool_done_mono = time.monotonic()
+            if name == "r1_exit":
+                self._last_tool_done_mono = 0.0
+                self._cancel_deferred_sleep_timer()
+            else:
+                self._last_tool_done_mono = time.monotonic()
+                self._schedule_followup_expiry_check(0.8)
 
     async def _execute_local_tool(self, name: str, args: dict[str, Any]) -> str:
         if name == "r1_time":
@@ -553,6 +606,7 @@ class MossBridge:
         self._closing = True
         if self._drain_timer_task and not self._drain_timer_task.done():
             self._drain_timer_task.cancel()
+        self._cancel_deferred_sleep_timer()
         for t in list(self._tool_tasks):
             if not t.done():
                 t.cancel()

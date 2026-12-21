@@ -8,7 +8,9 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
+import random
 import time
 import urllib.parse
 import uuid
@@ -115,6 +117,26 @@ class MossLiveError(RuntimeError):
         self.code = code
 
 
+def _parse_retry_after(exc: Exception, *, lo: float = 0.2, hi: float = 4.0) -> float | None:
+    resp = getattr(exc, "response", None)
+    headers = getattr(resp, "headers", None) if resp is not None else None
+    if headers is None:
+        return None
+    try:
+        raw = headers.get("retry-after") or headers.get("Retry-After")
+    except Exception:
+        return None
+    if raw is None:
+        return None
+    try:
+        val = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(val):
+        return None
+    return max(lo, min(hi, val))
+
+
 class MossLiveClient:
     """Manages one `/v1/realtime` full-duplex session with MOSS-Live-1.1."""
 
@@ -192,7 +214,7 @@ class MossLiveClient:
 
         url = self._build_ws_url()
         headers = {"Authorization": f"Bearer {self.config.api_key}"}
-        retry_delays = (0.6, 1.2)
+        retry_delays = (0.5, 1.0, 1.8, 2.8)
         per_attempt_timeout = min(timeout_s, 8.0)
         ws = None
         for attempt in range(len(retry_delays) + 1):
@@ -220,8 +242,13 @@ class MossLiveClient:
                 )
                 if attempt >= len(retry_delays) or not transient:
                     raise
-                delay = retry_delays[attempt]
-                log.warning("MOSS Live connect attempt %d failed (%s); retrying in %.1fs", attempt + 1, exc, delay)
+                retry_after = _parse_retry_after(exc)
+                if retry_after is not None:
+                    delay = retry_after
+                else:
+                    base = retry_delays[attempt]
+                    delay = base + random.uniform(0.0, min(0.35, base * 0.25))
+                log.warning("MOSS Live connect attempt %d failed (%s); retrying in %.2fs", attempt + 1, exc, delay)
                 await asyncio.sleep(delay)
 
         self._ws = ws

@@ -140,9 +140,13 @@ def application(rt, admin, pair):
         with wave.open(str(path), "rb") as wav:
             resp = web.StreamResponse(headers={"Content-Type": "application/octet-stream",
                                                "Cache-Control": "no-store"})
-            await resp.prepare(request)
-            while chunk := wav.readframes(4096):
-                await resp.write(chunk)
+            try:
+                await resp.prepare(request)
+                while chunk := wav.readframes(4096):
+                    await resp.write(chunk)
+                await resp.write_eof()
+            except (ConnectionError, ConnectionResetError, BrokenPipeError):
+                return resp
             return resp
 
     async def shutdown(app):
