@@ -21,7 +21,7 @@ from aiohttp import ClientSession, CookieJar, WSServerHandshakeError, web
 from r1.asr_link import DesktopAsr, DesktopStreamHandle, PREFIX_ONESHOT, PREFIX_STREAM
 from r1.audio import AsrResult, LocalXAsrEngine, Models, XAsrStreamSession
 from r1.dashboard import valid
-from r1.session import Runtime, Session
+from r1.session import Runtime, Session, compute_r2t2_endpoint_ms
 from r1.voice_guards import (
     check_echo_against_clauses,
     classify_barge_in_text,
@@ -529,8 +529,9 @@ class SessionStreamingPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(len(replayed_bytes[0]), 6400)
         fail_handle.cancel.assert_awaited_once()
 
-    async def test_adaptive_noise_floor_endpointing_and_next_utt_buffering_p0_05(self):
+    async def test_continuous_stream_model_trailing_silence_and_next_utt_buffering_p0_05(self):
         sess, rt, _ = self._make_session(streaming_available=True)
+        rt.settings["vad_silence_s"] = 0.40
         fed_chunks = []
         finish_gate = asyncio.Event()
 
@@ -553,28 +554,27 @@ class SessionStreamingPipelineTests(unittest.IsolatedAsyncioTestCase):
         rt.desktop_asr.start_stream = AsyncMock(side_effect=[handle1, handle2])
         sess.respond = AsyncMock()
 
-        # Gradual room ambient rise adapts noise floor up without opening a stream
-        for level in (0.011, 0.014, 0.018, 0.022, 0.025):
-            amb = _const_rms_pcm16(0.08, level)
-            for _ in range(20):
-                await sess.frame(amb)
-        self.assertIsNone(sess._r2t2_handle)
-        self.assertGreater(sess._r2t2_noise_floor, 0.018)
-        ambient = _const_rms_pcm16(0.08, 0.025)
-
-        # Loud speech opens R2T2 stream and sends 160ms (5120B) chunks
-        speech = _const_rms_pcm16(0.20, 0.20)
-        await sess.frame(speech)
+        # Quiet audio (e.g. denoised soft speech at 0.001 RMS) opens stream immediately with zero RMS gate
+        quiet = _const_rms_pcm16(0.20, 0.001)
+        for _ in range(10):
+            await sess.frame(quiet)
         self.assertIs(sess._r2t2_handle, handle1)
         self.assertTrue(all(n == 5120 for n in fed_chunks))
+        # While still silent (no text), rolling pre-speech buffer stays bounded <= 1.6s (25600 samples)
+        self.assertLessEqual(sess._r2t2_utt_samples, 25600)
+        self.assertFalse(sess._user_in_speech())
 
-        # Simulate R2T2 delta with terminal punctuation and elapsed stable/quiet times
-        await sess._on_r2t2_delta({"text": "明天天气怎么样。"})
-        sess._r2t2_last_change_mono = time.monotonic() - 0.60
-        sess._r2t2_quiet_since_mono = time.monotonic() - 0.50
+        # Incomplete syntactic tail ("那你没听到吗？我说") does NOT cut off at 800ms trailing silence
+        self.assertGreaterEqual(compute_r2t2_endpoint_ms("那你没听到吗？我说", 0.40), 1440)
+        await sess._on_r2t2_delta({"text": "那你没听到吗？我说", "trailing_silent_ms": 0})
+        await sess._on_r2t2_delta({"text": "那你没听到吗？我说", "trailing_silent_ms": 800})
+        self.assertFalse(sess._r2t2_finishing)
 
-        # Ambient frame (~0.025) is well below adaptive quiet_thr (= max(0.015, nf*1.55, 0.20*0.28)=0.056) -> triggers finalize
-        await sess.frame(ambient)
+        # Complete terminal punctuation triggers finalize at 640ms model-native trailing silence
+        await sess._on_r2t2_delta({"text": "明天天气怎么样。", "trailing_silent_ms": 0})
+        await sess._on_r2t2_delta({"text": "明天天气怎么样。", "trailing_silent_ms": 480})
+        self.assertFalse(sess._r2t2_finishing)
+        await sess._on_r2t2_delta({"text": "明天天气怎么样。", "trailing_silent_ms": 640})
         await asyncio.sleep(0.02)
         self.assertTrue(sess._r2t2_finishing)
 
@@ -590,19 +590,18 @@ class SessionStreamingPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(sess._r2t2_handle, handle2)
         sess.respond.assert_awaited_once_with("明天天气怎么样")
 
-    async def test_unconditional_15s_cap_p1_03(self):
+    async def test_15s_utterance_cap_and_idle_rolling_trim_p1_03(self):
         sess, rt, _ = self._make_session(streaming_available=True)
-        sess._failover_r2t2_to_local = AsyncMock()
+        sess._schedule_r2t2_finalize = Mock()
         sess._r2t2_handle = SimpleNamespace(failed=False, feed_pcm16=AsyncMock(return_value=True), cancel=AsyncMock())
         sess._utterance_backend = "desktop-r2t2"
         sess._r2t2_open_mono = time.monotonic() - 15.0
         sess._r2t2_utt_samples = 16000 * 15
-        sess._r2t2_last_text = ""
+        sess._r2t2_last_text = "这是一段很长的持续发言"
 
-        # Even with empty text, 15s cap triggers local failover unconditionally
+        # 15s hard cap forces finalize once speech is active
         await sess.frame(_const_rms_pcm16(0.04, 0.05))
-        sess._failover_r2t2_to_local.assert_awaited_once()
-        self.assertEqual(sess._failover_r2t2_to_local.await_args.args[0], "no_text_max_duration")
+        sess._schedule_r2t2_finalize.assert_called_once()
 
     async def test_last_playback_end_mono_isolation_p1_04(self):
         sess, rt, _ = self._make_session()
@@ -657,7 +656,10 @@ class SessionStreamingPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(sess._user_in_speech())
 
         sess._r2t2_handle = SimpleNamespace(failed=False, cancel=AsyncMock())
+        self.assertFalse(sess._user_in_speech())
+        sess._r2t2_last_text = "正在说话"
         self.assertTrue(sess._user_in_speech())
+        sess._r2t2_last_text = ""
         sess._r2t2_handle = None
         sess._r2t2_finishing = True
         self.assertTrue(sess._user_in_speech())

@@ -211,6 +211,7 @@ async def connected(
                                 "fixed": str(payload.get("fixed") or "")[:640],
                                 "new_fixed": str(payload.get("new_fixed") or "")[:200],
                                 "changed": bool(payload.get("changed")),
+                                "trailing_silent_ms": int(payload.get("trailing_silent_ms") or 0),
                                 "asr_ms": int(payload.get("asr_ms") or 0),
                             }
                         )

@@ -216,6 +216,8 @@ class R2T2StreamState:
     chunk_samples: list[int] = field(default_factory=list)
     last_fixed_text: str = ""
     _prev_full_text: str = ""
+    _prev_chunk_text: str = ""
+    trailing_silent_ms: int = 0
     _max_new_tokens: int = 4
 
 
@@ -508,6 +510,28 @@ class CudaGraphQwen3Asr:
         )
 
     def _trim_rolling_window(self, state: R2T2StreamState) -> None:
+        has_text = bool(state.last_fixed_text or state.text)
+        if not has_text:
+            # Keep a compact <=2.4s rolling audio window (~1.6s retained) while waiting in silence
+            # before the first speech token so GPU latency stays low and noise never locks language.
+            max_samples = int(2.4 * SAMPLE_RATE)
+            keep_samples = int(1.6 * SAMPLE_RATE)
+            if state.audio_accum.shape[0] <= max_samples or not state.chunk_samples:
+                return
+            target_drop = state.audio_accum.shape[0] - keep_samples
+            dropped = 0
+            drop_chunks = 0
+            while drop_chunks < len(state.chunk_samples) - 1 and dropped < target_drop:
+                dropped += state.chunk_samples[drop_chunks]
+                drop_chunks += 1
+            if dropped > 0 and dropped < state.audio_accum.shape[0]:
+                state.audio_accum = state.audio_accum[dropped:]
+                state.chunk_samples = state.chunk_samples[drop_chunks:]
+                state.chunk_text = state.chunk_text[drop_chunks:]
+                if state.force_language is None:
+                    state.language = ""
+            return
+
         max_samples = 16 * SAMPLE_RATE
         target_drop = 8 * SAMPLE_RATE
         if state.audio_accum.shape[0] <= max_samples or not state.chunk_samples:
@@ -616,18 +640,22 @@ class CudaGraphQwen3Asr:
             state._raw_decoded = state._raw_decoded.split("|")[0]
 
             if _ASR_TEXT_TAG not in state._raw_decoded and state.force_language is None:
-                # Still wait/header phase: grow budget so small chunks can always complete language tag
-                state._max_new_tokens = min(max_floor, max(8, state._max_new_tokens + 2))
+                # Still wait/header phase: 6-8 tokens fits language tag + 1st token without silence loops
+                state._max_new_tokens = min(8, max(6, state._max_new_tokens))
                 state.chunk_id += 1
                 state.chunk_text.append("")
                 state.chunk_samples.append(int(chunk.shape[0]))
                 decoded_any = True
+                if state._prev_chunk_text:
+                    state.trailing_silent_ms += int(round(chunk.shape[0] / SAMPLE_RATE * 1000))
+                else:
+                    state.trailing_silent_ms = 0
                 continue
 
             fixed_text = self._compute_fixed_prefix(
                 state._raw_decoded, state.unfixed_token_num, state.force_language
             )
-            if lang:
+            if lang and (txt.strip() or fixed_text.strip() or state.last_fixed_text):
                 state.language = lang
             state.text = txt.split("|")[0]
             state.chunk_id += 1
@@ -651,6 +679,26 @@ class CudaGraphQwen3Asr:
             if _last_unit_is_chinese(state.text):
                 next_max = max(base_tok, 2 * next_max)
             state._max_new_tokens = min(max_floor, max(base_tok, next_max))
+
+            # Track model-native audio-time trailing silence ignoring trailing punctuation flicker
+            step_full = state.last_fixed_text
+            step_win_prefix = "".join(state.chunk_text).strip()
+            step_cur_txt = state.text.strip()
+            if step_cur_txt.startswith(step_win_prefix):
+                step_full = state.last_fixed_text + step_cur_txt[len(step_win_prefix):]
+            elif not state.last_fixed_text:
+                step_full = step_cur_txt
+            step_full = step_full.strip()
+            if _is_context_echo(step_full, state.context):
+                step_full = ""
+            step_content = re.sub(r"[\s，。！？；：、,.!?;:\-—…]+", "", step_full)
+            if not step_content:
+                state.trailing_silent_ms = 0
+            elif step_content != state._prev_chunk_text:
+                state.trailing_silent_ms = 0
+                state._prev_chunk_text = step_content
+            else:
+                state.trailing_silent_ms += int(round(chunk.shape[0] / SAMPLE_RATE * 1000))
 
         elapsed_ms = int((time.perf_counter() - t0) * 1000)
         new_fixed = state.last_fixed_text[len(prev_fixed):] if state.last_fixed_text.startswith(prev_fixed) else ""
@@ -679,6 +727,7 @@ class CudaGraphQwen3Asr:
             "new_fixed": new_fixed,
             "language": state.language,
             "changed": changed,
+            "trailing_silent_ms": int(state.trailing_silent_ms) if full_text else 0,
             "asr_ms": elapsed_ms,
         }
 

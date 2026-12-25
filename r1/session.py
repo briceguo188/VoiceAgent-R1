@@ -35,6 +35,34 @@ _MUSIC_CMD_MAP = {
 VALID_ASR_BACKENDS = ("desktop-r2t2", "desktop-qwen3", "x-asr-cpu", "sensevoice-cpu")
 DEFAULT_SPEAKING_GAIN = 3.2
 
+_R2T2_INCOMPLETE_TAIL_RE = re.compile(
+    r"(?:[，、：,;:\-—…]$|"
+    r"(?:我说|我想|我要|就是|然后|但是|不过|因为|所以|如果|虽然|或者|还是|而且|并且|比如|"
+    r"帮我|给我|请帮我|请问|那个|这个|就是说|我的意思是|把|让|叫|"
+    r"放一首|换一首|播放|打开|关闭|查一下|搜一下|告诉我|能不能|可以帮我)$)"
+)
+
+
+def compute_r2t2_endpoint_ms(text: str, base_silence_s: float = 0.40) -> int:
+    """Compute required model-native trailing silence (ms) for Confucius4-R2T2 endpointing.
+
+    Follows Kaldi/Sherpa-ONNX audio-time trailing-blank rules combined with LiveKit/AssemblyAI
+    semantic end-of-turn tiers (no hand-tuned RMS energy thresholds):
+      - Incomplete syntactic/continuation tail (e.g. '那你没听到吗？我说' / trailing comma): >= 1440 ms
+      - Terminal punctuation ('。！？.!?') with >= 2 content chars: >= 640 ms
+      - Unpunctuated or single-char fragment: >= 960 ms
+    """
+    t = (text or "").strip()
+    base_ms = max(400, int(round(float(base_silence_s or 0.40) * 1000)))
+    if not t:
+        return max(960, int(round(base_ms * 2.0)))
+    if _R2T2_INCOMPLETE_TAIL_RE.search(t):
+        return max(1440, int(round(base_ms * 2.5)))
+    content_chars = re.sub(r"[\s，。！？；：、,.!?;:\-—…]+", "", t)
+    if t[-1] in "。！？.!?" and len(content_chars) >= 2:
+        return max(640, int(round(base_ms * 1.3)))
+    return max(960, int(round(base_ms * 2.0)))
+
 
 def normalize_speaking_gain(value, fallback: float = DEFAULT_SPEAKING_GAIN) -> float:
     if isinstance(value, bool):
@@ -291,6 +319,7 @@ class Session:
         self._xasr_overlapped_playback = False
         self._utterance_backend = ""
         self._r2t2_handle: DesktopStreamHandle | None = None
+        self._r2t2_opening = False
         self._r2t2_epoch = 0
         self._r2t2_pcm_pending = bytearray()
         self._r2t2_next_utt_pcm = bytearray()
@@ -301,9 +330,9 @@ class Session:
         self._r2t2_open_mono = 0.0
         self._r2t2_last_text = ""
         self._r2t2_last_change_mono = 0.0
-        self._r2t2_quiet_since_mono = 0.0
-        self._r2t2_utt_peak_rms = 0.0
-        self._r2t2_noise_floor = 0.008
+        self._r2t2_last_delta_mono = 0.0
+        self._r2t2_trailing_silent_ms = 0
+        self._r2t2_endpoint_ms = 0
         self._r2t2_barge_fired = False
         self._r2t2_overlapped_playback = False
         self._r2t2_finishing = False
@@ -666,7 +695,7 @@ class Session:
                     pass
         if self.xasr_session is not None and getattr(self.xasr_session, "in_speech", False):
             return True
-        if self._r2t2_handle is not None or self._r2t2_finishing:
+        if self._r2t2_last_text or self._r2t2_finishing:
             return True
         if self._r2t2_finalize_task is not None and not self._r2t2_finalize_task.done():
             return True
@@ -744,6 +773,7 @@ class Session:
             fin_task.cancel()
         handle = self._r2t2_handle
         self._r2t2_handle = None
+        self._r2t2_opening = False
         self._r2t2_pcm_pending.clear()
         self._r2t2_next_utt_pcm.clear()
         self._r2t2_preroll.clear()
@@ -753,8 +783,9 @@ class Session:
         self._r2t2_open_mono = 0.0
         self._r2t2_last_text = ""
         self._r2t2_last_change_mono = 0.0
-        self._r2t2_quiet_since_mono = 0.0
-        self._r2t2_utt_peak_rms = 0.0
+        self._r2t2_last_delta_mono = 0.0
+        self._r2t2_trailing_silent_ms = 0
+        self._r2t2_endpoint_ms = 0
         self._r2t2_barge_fired = False
         self._r2t2_overlapped_playback = False
         self._r2t2_finishing = False
@@ -787,7 +818,7 @@ class Session:
                 scheduled = True
         if self._r2t2_finishing:
             return True
-        if self._r2t2_handle is not None and (self._r2t2_last_text or self._r2t2_utt_samples >= 4800):
+        if self._r2t2_handle is not None and self._r2t2_last_text:
             self._schedule_r2t2_finalize(time.monotonic())
             scheduled = True
         elif self._r2t2_handle is not None:
@@ -816,15 +847,32 @@ class Session:
             await self.cancel(reason="barge_in")
 
     async def _on_r2t2_delta(self, data: dict) -> None:
-        text = str(data.get("text") or "").strip()
-        if not text:
+        if self._r2t2_finishing or self._r2t2_handle is None:
             return
+        text = str(data.get("text") or "").strip()
+        trailing_ms = max(0, int(data.get("trailing_silent_ms") or 0))
         now = time.monotonic()
-        self._maybe_extend_stream_awake()
+        self._r2t2_last_delta_mono = now
+        if not text:
+            self._r2t2_trailing_silent_ms = 0
+            return
+        if not self._r2t2_last_text:
+            self._utterance_backend = "desktop-r2t2"
         if text != self._r2t2_last_text:
+            prev_content = re.sub(r"[\s，。！？；：、,.!?;:\-—…]+", "", self._r2t2_last_text)
+            cur_content = re.sub(r"[\s，。！？；：、,.!?;:\-—…]+", "", text)
             self._r2t2_last_text = text
-            self._r2t2_last_change_mono = now
+            if cur_content != prev_content:
+                self._r2t2_last_change_mono = now
+                self._maybe_extend_stream_awake()
             await self._maybe_streaming_barge_in(text, fired_attr="_r2t2_barge_fired")
+        # Evaluate model-native audio-time trailing silence combined with semantic completeness
+        self._r2t2_trailing_silent_ms = trailing_ms
+        base_sil = float(self.rt.settings.get("vad_silence_s", 0.40) or 0.40)
+        need_ms = compute_r2t2_endpoint_ms(self._r2t2_last_text, base_sil)
+        if trailing_ms >= need_ms:
+            self._r2t2_endpoint_ms = trailing_ms
+            self._schedule_r2t2_finalize(now)
 
     async def _failover_r2t2_to_local(self, reason: str, *, playback_active: bool = False) -> None:
         """Fail over an active R2T2 utterance to local CPU X-ASR/SenseVoice without losing PCM."""
@@ -834,6 +882,7 @@ class Session:
         if handle is None:
             return
         self._r2t2_handle = None
+        self._r2t2_opening = False
         utt_epoch = self._r2t2_epoch
         overlapped = bool(self._r2t2_overlapped_playback)
         seg = np.concatenate(self._r2t2_utt_buf) if self._r2t2_utt_buf else np.zeros(0, dtype=np.float32)
@@ -842,9 +891,10 @@ class Session:
         self._r2t2_pcm_pending.clear()
         self._r2t2_last_text = ""
         self._r2t2_last_change_mono = 0.0
-        self._r2t2_quiet_since_mono = 0.0
+        self._r2t2_last_delta_mono = 0.0
+        self._r2t2_trailing_silent_ms = 0
+        self._r2t2_endpoint_ms = 0
         self._r2t2_open_mono = 0.0
-        self._r2t2_utt_peak_rms = 0.0
         self._r2t2_barge_fired = False
         self._r2t2_overlapped_playback = False
         try:
@@ -876,6 +926,7 @@ class Session:
             return
         self._r2t2_finishing = True
         self._r2t2_handle = None
+        self._r2t2_opening = False
         utt_epoch = self._r2t2_epoch
         overlapped = self._r2t2_overlapped_playback
         pending_tail = bytes(self._r2t2_pcm_pending)
@@ -887,9 +938,10 @@ class Session:
         self._r2t2_preroll_samples = 0
         self._r2t2_last_text = ""
         self._r2t2_last_change_mono = 0.0
-        self._r2t2_quiet_since_mono = 0.0
+        self._r2t2_last_delta_mono = 0.0
+        self._r2t2_trailing_silent_ms = 0
+        self._r2t2_endpoint_ms = 0
         self._r2t2_open_mono = 0.0
-        self._r2t2_utt_peak_rms = 0.0
         self._r2t2_barge_fired = False
         self._r2t2_overlapped_playback = False
         replay_next = b""
@@ -1006,7 +1058,6 @@ class Session:
             return
         pcm_slice = raw_bytes[:even]
         f32 = np.frombuffer(pcm_slice, dtype="<i2").astype(np.float32) / 32768.0
-        raw_rms = float(np.sqrt(np.mean(f32 * f32))) if f32.size else 0.0
         now = time.monotonic()
 
         if self._r2t2_finishing:
@@ -1015,58 +1066,52 @@ class Session:
                 self._r2t2_next_utt_pcm.extend(pcm_slice)
             return
 
-        # Adaptive ambient noise floor tracker (critical for R1 4mic-aec 4x-5x gain where
-        # room background RMS can sit at 0.015-0.035 and would defeat any fixed silence threshold)
-        nf = float(self._r2t2_noise_floor or 0.008)
-        if self._r2t2_handle is None:
-            alpha = 0.08 if raw_rms <= nf * 1.4 else 0.015
-            nf = (1.0 - alpha) * nf + alpha * raw_rms
-        elif raw_rms < nf * 1.2:
-            nf = 0.96 * nf + 0.04 * raw_rms
-        nf = max(0.003, min(0.060, nf))
-        self._r2t2_noise_floor = nf
-
+        # Continuous no-VAD streaming (matches official Confucius4-R2T2 & X-ASR architecture):
+        # Never block stream opening with hand-tuned RMS gates; R2T2 emits wait ('|') with zero
+        # hallucination during silence and triggers endpointing via model-native trailing_silent_ms.
         if self._r2t2_handle is None:
             self._r2t2_preroll.append(f32)
             self._r2t2_preroll_samples += f32.size
-            while self._r2t2_preroll_samples > 5120 and len(self._r2t2_preroll) > 1:
+            while self._r2t2_preroll_samples > 16000 * 2 and len(self._r2t2_preroll) > 1:
                 dropped = self._r2t2_preroll.pop(0)
                 self._r2t2_preroll_samples -= dropped.size
-            open_thr = max(0.020, nf * 2.4) if playback_active else max(0.008, nf * 2.0)
-            if raw_rms < open_thr:
+            if self._r2t2_opening:
                 return
+            self._r2t2_opening = True
             open_epoch = self.capture_epoch
-            handle = await self.rt.desktop_asr.start_stream(
-                context=self._build_r2t2_context(),
-                language="",
-                chunk_ms=160,
-                lookahead_ms=160,
-                unfixed_token_num=1,
-                on_delta=self._on_r2t2_delta,
-                on_error=lambda reason: self._failover_r2t2_to_local(
-                    reason, playback_active=self._is_playback_active()
-                ),
-            )
+            try:
+                handle = await self.rt.desktop_asr.start_stream(
+                    context=self._build_r2t2_context(),
+                    language="",
+                    chunk_ms=160,
+                    lookahead_ms=160,
+                    unfixed_token_num=1,
+                    on_delta=self._on_r2t2_delta,
+                    on_error=lambda reason: self._failover_r2t2_to_local(
+                        reason, playback_active=self._is_playback_active()
+                    ),
+                )
+            finally:
+                self._r2t2_opening = False
             if open_epoch != self.capture_epoch or not self._mic_accept or self._r2t2_finishing:
                 if handle is not None:
                     await handle.cancel()
                 return
             if handle is None:
                 if getattr(self.rt.models, "xasr_ready", False):
-                    self._utterance_backend = "x-asr-cpu"
                     preroll_i16 = np.clip(np.concatenate(self._r2t2_preroll) * 32768.0, -32768, 32767).astype("<i2").tobytes()
                     self._r2t2_preroll.clear()
                     self._r2t2_preroll_samples = 0
                     await self._handle_xasr_stream_pcm(preroll_i16, playback_active=playback_active)
                 return
-            self._utterance_backend = "desktop-r2t2"
             self._r2t2_handle = handle
             self._r2t2_epoch = open_epoch
             self._r2t2_open_mono = now
             self._r2t2_last_text = ""
             self._r2t2_last_change_mono = now
-            self._r2t2_quiet_since_mono = 0.0
-            self._r2t2_utt_peak_rms = raw_rms
+            self._r2t2_last_delta_mono = now
+            self._r2t2_trailing_silent_ms = 0
+            self._r2t2_endpoint_ms = 0
             self._r2t2_barge_fired = False
             self._r2t2_overlapped_playback = bool(playback_active)
             self._r2t2_utt_buf = list(self._r2t2_preroll)
@@ -1078,19 +1123,13 @@ class Session:
         else:
             if playback_active:
                 self._r2t2_overlapped_playback = True
-            self._r2t2_utt_peak_rms = max(self._r2t2_utt_peak_rms, raw_rms)
             self._r2t2_utt_buf.append(f32)
             self._r2t2_utt_samples += f32.size
+            if not self._r2t2_last_text:
+                while self._r2t2_utt_samples > 25600 and len(self._r2t2_utt_buf) > 1:
+                    dropped = self._r2t2_utt_buf.pop(0)
+                    self._r2t2_utt_samples -= dropped.size
             self._r2t2_pcm_pending.extend(pcm_slice)
-
-        # Adaptive quiet threshold: tracks room noise floor AND drops below utterance speech peak
-        peak_rms = float(self._r2t2_utt_peak_rms or raw_rms)
-        quiet_thr = max(0.015, nf * 1.55, peak_rms * 0.28)
-        if raw_rms >= quiet_thr:
-            self._r2t2_quiet_since_mono = 0.0
-            self._maybe_extend_stream_awake()
-        elif self._r2t2_quiet_since_mono == 0.0:
-            self._r2t2_quiet_since_mono = now
 
         # Push in 160ms (5120 bytes) chunks matching R2T2 BF16 chunk_ms=160
         while len(self._r2t2_pcm_pending) >= 5120 and self._r2t2_handle is not None:
@@ -1101,31 +1140,23 @@ class Session:
                 await self._failover_r2t2_to_local("feed_failed", playback_active=playback_active)
                 return
 
-        # Hard 15s cap applies unconditionally (even if model emitted no text) to bound memory
-        if self._r2t2_handle is not None and self._r2t2_utt_samples >= 16000 * 15:
-            if self._r2t2_last_text:
-                self._schedule_r2t2_finalize(now)
-            else:
-                await self._failover_r2t2_to_local("no_text_max_duration", playback_active=playback_active)
+        if self._r2t2_handle is None:
             return
 
-        # Pure streaming endpointing (NO Silero VAD): text stability + adaptive quiet check
-        if self._r2t2_handle is not None:
-            if self._r2t2_last_text:
-                endpoint_s = max(0.48, float(self.rt.settings.get("vad_silence_s", 0.48)))
-                ends_punct = self._r2t2_last_text[-1] in "。！？.!?"
-                if ends_punct and raw_rms < quiet_thr:
-                    endpoint_s = min(endpoint_s, 0.36)
-                text_stable_for = now - self._r2t2_last_change_mono
-                quiet_for = (now - self._r2t2_quiet_since_mono) if self._r2t2_quiet_since_mono > 0.0 else 0.0
-                quiet_ok = quiet_for >= min(endpoint_s, 0.38)
-                ceiling_s = 1.1 if ends_punct else 1.4
-                if (text_stable_for >= endpoint_s and quiet_ok) or text_stable_for >= ceiling_s:
-                    self._schedule_r2t2_finalize(now)
-            else:
-                quiet_for = (now - self._r2t2_quiet_since_mono) if self._r2t2_quiet_since_mono > 0.0 else 0.0
-                if (now - self._r2t2_open_mono) >= 1.8 and (quiet_for >= 0.9 or (now - self._r2t2_open_mono) >= 3.2):
-                    self.reset_streaming_asr()
+        # Kaldi Rule 3 hard utterance cap (15s once speech started) to bound memory & latency
+        if self._r2t2_last_text and self._r2t2_utt_samples >= 16000 * 15:
+            self._r2t2_endpoint_ms = max(int(self._r2t2_trailing_silent_ms), 160)
+            self._schedule_r2t2_finalize(now)
+            return
+
+        # Safety net if GPU stops emitting deltas while text is already present
+        if self._r2t2_last_text:
+            base_sil = float(self.rt.settings.get("vad_silence_s", 0.40) or 0.40)
+            need_s = compute_r2t2_endpoint_ms(self._r2t2_last_text, base_sil) / 1000.0
+            stalled_s = now - float(self._r2t2_last_delta_mono or self._r2t2_last_change_mono or now)
+            if stalled_s >= max(2.4, need_s + 1.2):
+                self._r2t2_endpoint_ms = int(round((now - self._r2t2_last_change_mono) * 1000))
+                self._schedule_r2t2_finalize(now)
 
     async def _handle_xasr_stream_pcm(self, raw_bytes: bytes, *, playback_active: bool) -> None:
         if not raw_bytes:

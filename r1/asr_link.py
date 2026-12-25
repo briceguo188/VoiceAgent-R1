@@ -40,6 +40,7 @@ class DesktopStreamHandle:
         self.failed = False
         self.latest_text = ""
         self.latest_fixed = ""
+        self.trailing_silent_ms = 0
         self.last_asr_ms = 0
 
     def _fail(self, reason: str) -> None:
@@ -210,6 +211,7 @@ class DesktopAsr:
                             break
                         h.latest_text = text.strip()
                         h.latest_fixed = fixed.strip()
+                        h.trailing_silent_ms = int(data.get("trailing_silent_ms") or 0)
                         h.last_asr_ms = int(data.get("asr_ms") or 0)
                         if h.on_delta is not None:
                             try:
