@@ -126,8 +126,16 @@ function engineSwitcher() {
 }
 function serviceRows() {
   const s=snapshot.services
+  const asrModel=esc(s.asr_model||'SenseVoice')
+  const asrBadge=!s.asr
+    ? badge(false,'已就绪','未配置')
+    : s.asr_degraded
+      ? badge(true,'已降级','未配置')
+      : (s.desktop_streaming && s.asr_backend_active==='desktop-r2t2')
+        ? badge(true,'流式在线','未配置')
+        : badge(true,'已就绪','未配置')
   return [
-    ['mic','blue','语音识别','SenseVoice',badge(s.asr,'已配置','未配置')],
+    ['mic','blue','语音识别',asrModel,asrBadge],
     ['audio-lines','purple','语音合成',ttsLabel(),badge(s.tts,'已启用','已关闭')],
     ['sparkles','orange','全双工实时','MOSS Live 1.1',badge(s.moss,'已配置','未配置')],
     ['fingerprint','green','声纹识别','3D-Speaker',badge(s.speaker,'已配置','未配置')],
@@ -186,6 +194,12 @@ function voice() {
   const k='edge_voice'
   const mossVoices=snapshot.voices.moss_voice_id||snapshot.moss?.voices||[]
   const scenarios=[{id:'eager',name:'灵敏（快速插话）'},{id:'normal',name:'平衡（默认）'},{id:'cautious',name:'谨慎（抗环境噪）'}]
+  const asrBackends=[
+    {id:'desktop-r2t2',name:'桌面 GPU 流式（Confucius4-R2T2，免 VAD）'},
+    {id:'desktop-qwen3',name:'桌面 GPU 整句（Qwen3-ASR + VAD）'},
+    {id:'x-asr-cpu',name:'本地 CPU 流式（X-ASR 480ms，免 VAD）'},
+    {id:'sensevoice-cpu',name:'本地 CPU 整句（SenseVoice + VAD）'}
+  ]
   return `<div class="grid">
     <section class="card">${heading('传统链路 · 语音合成')}
       ${choose('Edge 音色',k,snapshot.voices[k])}
@@ -202,7 +216,7 @@ function voice() {
       ${toggle('识别说话人','speaker_enabled')+slider('匹配阈值','speaker_threshold',.1,.99,.01)}
       ${Object.entries(snapshot.members).map(([k,n])=>line(esc(k),esc(n)+' 条样本')).join('')||blank('还没有录入声纹')}
       <button class="soft" data-do="enroll">${icon('plus')}添加声纹</button><small>仅供模拟器显示匹配结果；特征保存在网关内存，重启清除。</small></section>
-    <section class="card">${heading('说话检测')+slider('语音阈值','vad_threshold',.1,.95,.01)+slider('停顿时长','vad_silence_s',.2,2.5,.05,' 秒')}</section>
+    <section class="card">${heading('说话检测与识别')+choose('语音识别引擎','asr_backend',asrBackends)+slider('语音阈值','vad_threshold',.1,.95,.01)+slider('停顿时长','vad_silence_s',.2,2.5,.05,' 秒')}</section>
     </div>`
 }
 function elapsed(s) {

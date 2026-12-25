@@ -74,6 +74,7 @@ def configured_runtime():
         moss_ws_base=moss_ws,
         moss_api_base=moss_api,
         default_engine=os.getenv("R1_DEFAULT_ENGINE", "traditional"),
+        default_asr_backend=os.getenv("R1_ASR_BACKEND", "desktop-r2t2"),
     )
 
 
@@ -93,9 +94,16 @@ async def _close_superseded(old: Session) -> None:
                 pass
 
 
-def application(rt, admin, pair):
+def application(rt, admin, pair, asr_token=None):
     if admin == pair or not all(re.fullmatch("[0-9a-f]{64}", k) for k in (admin, pair)):
         raise RuntimeError("Initialize fresh, independent keys first")
+    if asr_token is not None:
+        if (
+            not isinstance(asr_token, str)
+            or not re.fullmatch("[0-9a-f]{64}", asr_token)
+            or asr_token in (admin, pair)
+        ):
+            raise RuntimeError("Initialize fresh, independent keys first")
     dashboard = Dashboard(admin, rt)
     evict_tasks: set[asyncio.Task] = set()
 
@@ -105,6 +113,12 @@ def application(rt, admin, pair):
         if route.name in ("device", "music"):
             supplied = request.headers.get("Authorization", "").encode()
             if not secrets.compare_digest(supplied, ("Bearer " + pair).encode()):
+                raise web.HTTPUnauthorized()
+        elif route.name == "desktop_asr":
+            if asr_token is None:
+                raise web.HTTPNotFound()
+            supplied = request.headers.get("Authorization", "").encode()
+            if not secrets.compare_digest(supplied, ("Bearer " + asr_token).encode()):
                 raise web.HTTPUnauthorized()
         elif (route.name or "").startswith("console_"):
             try:
@@ -149,7 +163,15 @@ def application(rt, admin, pair):
                 return resp
             return resp
 
+    async def desktop_asr_ws(request):
+        return await rt.desktop_asr.handle(request)
+
     async def shutdown(app):
+        if getattr(rt, "desktop_asr", None) is not None:
+            try:
+                await rt.desktop_asr.shutdown(app)
+            except Exception:
+                pass
         moss_closes = []
         active_sessions = list(dashboard.sim_sessions.values())
         if rt.device is not None:
@@ -169,6 +191,7 @@ def application(rt, admin, pair):
     app = web.Application(middlewares=[auth], client_max_size=4 * 1024 * 1024)
     app.router.add_get("/r1", voice, name="device")
     app.router.add_get("/music/{key}", music, name="music")
+    app.router.add_get("/pc/asr-v1", desktop_asr_ws, name="desktop_asr")
     dashboard.mount(app)
     app.on_shutdown.append(shutdown)
     return app
@@ -181,6 +204,12 @@ if __name__ == "__main__":
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(PRIVATE / "gateway.pem", PRIVATE / "gateway.key")
-    app = application(configured_runtime(), (PRIVATE / "admin").read_text().strip(),
-                      (PRIVATE / "pair").read_text().strip())
+    asr_path = PRIVATE / "asr"
+    asr_key = asr_path.read_text().strip() if asr_path.is_file() else None
+    app = application(
+        configured_runtime(),
+        (PRIVATE / "admin").read_text().strip(),
+        (PRIVATE / "pair").read_text().strip(),
+        asr_token=asr_key,
+    )
     web.run_app(app, host=str(ip), port=8443, ssl_context=ctx, access_log=None, shutdown_timeout=3)

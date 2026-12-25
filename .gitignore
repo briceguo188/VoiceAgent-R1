@@ -14,6 +14,7 @@
 !.env.example
 !LICENSE
 !requirements.txt
+!asr_gpu/requirements-gpu.txt
 !deploy/systemd/*.example
 !r1/AndroidManifest.xml
 !r1/keywords.txt

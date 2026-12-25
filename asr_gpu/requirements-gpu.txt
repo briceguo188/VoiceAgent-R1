@@ -1,0 +1,19 @@
+# Optional desktop GPU ASR engine & reverse bridge dependencies.
+# Install inside an isolated venv (e.g. asr_gpu/.venv) on the desktop GPU host —
+# keep the NAS/gateway requirements.txt lightweight without torch/fastapi/uvicorn.
+#
+# Install PyTorch with CUDA first for your GPU driver, for example:
+#   pip install torch --index-url https://download.pytorch.org/whl/cu124
+
+torch>=2.5
+transformers>=4.51,<5
+qwen-asr>=0.0.6
+safetensors>=0.4
+numpy>=1.26
+fastapi>=0.115
+uvicorn[standard]>=0.30
+websockets>=13
+aiohttp>=3.10
+
+# Optional: required only when running with DESKTOP_ASR_QUANT=int8
+# torchao>=0.10

@@ -1,4 +1,6 @@
 """Shared R1 and simulator protocol supporting dual engines: Traditional SSE and MOSS-Live-1.1."""
+from __future__ import annotations
+
 import asyncio
 import json
 import math
@@ -9,11 +11,17 @@ import time
 import numpy as np
 from aiohttp import ClientSession, ClientTimeout, WSMsgType
 
-from .audio import samples
+from .asr_link import DesktopAsr, DesktopStreamHandle
+from .audio import AsrResult, XAsrStreamSession, samples
 from .denoiser import DEFAULT_DENOISE_MODE, DEFAULT_DENOISE_MODEL, MusicSpeechDenoiser
 from .moss_bridge import MossBridge, VALID_SCENARIOS
 from .moss_client import DEFAULT_MOSS_API_BASE, DEFAULT_MOSS_VOICE_ID, DEFAULT_MOSS_WS_BASE
 from .tts import pop_ready_clause, synthesize_edge_pcm, synthesize_openai_pcm
+from .voice_guards import (
+    check_echo_against_clauses,
+    classify_barge_in_text,
+    is_degenerate_transcript,
+)
 
 _VOLUME_ABS_RE = re.compile(r"音量(?:调到|设置为|调至)?\s*(100|\d{1,2})%?[。！]?")
 _MUSIC_CMD_MAP = {
@@ -24,7 +32,7 @@ _MUSIC_CMD_MAP = {
     "停止播放": "stop", "停止音乐": "stop",
 }
 
-
+VALID_ASR_BACKENDS = ("desktop-r2t2", "desktop-qwen3", "x-asr-cpu", "sensevoice-cpu")
 DEFAULT_SPEAKING_GAIN = 3.2
 
 
@@ -58,6 +66,8 @@ class Runtime:
         moss_ws_base=DEFAULT_MOSS_WS_BASE,
         moss_api_base=DEFAULT_MOSS_API_BASE,
         default_engine="traditional",
+        desktop_asr: DesktopAsr | None = None,
+        default_asr_backend: str = "desktop-r2t2",
     ):
         self.models = models
         self.tracks = tracks
@@ -70,11 +80,16 @@ class Runtime:
         self.moss_key = (moss_key or "").strip()
         self.moss_ws_base = (moss_ws_base or DEFAULT_MOSS_WS_BASE).rstrip("/")
         self.moss_api_base = (moss_api_base or DEFAULT_MOSS_API_BASE).rstrip("/")
+        self.desktop_asr = desktop_asr if desktop_asr is not None else DesktopAsr()
         self.device = None
         self.music_playing = False
         initial_engine = "moss-live" if (default_engine == "moss-live" and self.moss_key) else "traditional"
+        initial_asr = default_asr_backend if default_asr_backend in VALID_ASR_BACKENDS else "desktop-r2t2"
         self.settings = {
             "engine": initial_engine,
+            "asr_backend": initial_asr,
+            "hotwords": {},
+            "barge_in": True,
             "speaker_enabled": False,
             "speaker_threshold": 0.58,
             "vad_threshold": 0.5,
@@ -94,6 +109,94 @@ class Runtime:
     @property
     def moss_ready(self) -> bool:
         return bool(self.moss_key)
+
+    def effective_asr_status(self) -> dict:
+        configured = str(self.settings.get("asr_backend") or "desktop-r2t2")
+        if configured not in VALID_ASR_BACKENDS:
+            configured = "desktop-r2t2"
+        desktop = self.desktop_asr
+        desktop_connected = bool(desktop and desktop.ready and desktop.ws is not None and not desktop.ws.closed)
+        desktop_streaming = bool(desktop and desktop.streaming_available)
+        desktop_model = str(getattr(desktop, "model_label", "") or "")
+        desktop_quant = str(getattr(desktop, "quant", "") or "")
+        xasr_ready = bool(getattr(self.models, "xasr_ready", False))
+        sensevoice_ready = bool(getattr(self.models, "asr_ready", False))
+
+        active = "none"
+        degraded = False
+        if configured == "desktop-r2t2":
+            if desktop_streaming:
+                active = "desktop-r2t2"
+            elif xasr_ready:
+                active = "x-asr-cpu"
+                degraded = True
+            elif desktop_connected:
+                active = "desktop-qwen3"
+                degraded = True
+            elif sensevoice_ready:
+                active = "sensevoice-cpu"
+                degraded = True
+            else:
+                degraded = True
+        elif configured == "desktop-qwen3":
+            if desktop_connected:
+                active = "desktop-qwen3"
+            elif sensevoice_ready:
+                active = "sensevoice-cpu"
+                degraded = True
+            elif xasr_ready:
+                active = "x-asr-cpu"
+                degraded = True
+            else:
+                degraded = True
+        elif configured == "x-asr-cpu":
+            if xasr_ready:
+                active = "x-asr-cpu"
+            elif sensevoice_ready:
+                active = "sensevoice-cpu"
+                degraded = True
+            else:
+                degraded = True
+        elif configured == "sensevoice-cpu":
+            if sensevoice_ready:
+                active = "sensevoice-cpu"
+            else:
+                degraded = True
+
+        if active == "desktop-r2t2":
+            base_model = desktop_model or "Confucius4-R2T2"
+            asr_model = (
+                f"{base_model} ({desktop_quant})"
+                if desktop_quant and desktop_quant.lower() not in base_model.lower()
+                else base_model
+            )
+        elif active == "desktop-qwen3":
+            base_model = desktop_model or "Desktop GPU ASR"
+            asr_model = (
+                f"{base_model} ({desktop_quant})"
+                if desktop_quant and desktop_quant.lower() not in base_model.lower()
+                else base_model
+            )
+        elif active == "x-asr-cpu":
+            asr_model = "X-ASR 480ms (CPU)"
+        elif active == "sensevoice-cpu":
+            asr_model = "SenseVoice (CPU)"
+        else:
+            asr_model = "未配置"
+
+        return {
+            "configured": configured,
+            "active": active,
+            "desktop_connected": desktop_connected,
+            "desktop_streaming": desktop_streaming,
+            "desktop_model": desktop_model,
+            "desktop_quant": desktop_quant,
+            "xasr_ready": xasr_ready,
+            "sensevoice_ready": sensevoice_ready,
+            "degraded": degraded,
+            "asr_ready": active != "none",
+            "asr_model": asr_model,
+        }
 
     async def speak(self, text: str) -> bytes:
         snippet = (text or "")[:500]
@@ -168,11 +271,46 @@ class Session:
         self.rt = runtime
         self.browser = browser
         self.task = self.vad = self.play_id = None
-        self.until = 0
+        self.until = 0.0
         self.messages = []
         self.mic_mode = ""
         self.array_gain = 4.0
         self._last_tts_end_mono = 0.0
+        self.last_playback_end_mono = 0.0
+        self.capture_epoch = 0
+        self._mic_accept = True
+        self._spoken_clauses_history: list[str] = []
+        self.bg_tasks: set[asyncio.Task] = set()
+        self._final_seg_queue: list[tuple] = []
+        self._final_seg_worker: asyncio.Task | None = None
+
+        # No-VAD streaming ASR state (Desktop R2T2 / NAS CPU X-ASR)
+        self.xasr_session: XAsrStreamSession | None = None
+        self._xasr_lock = asyncio.Lock()
+        self._xasr_barge_fired = False
+        self._xasr_overlapped_playback = False
+        self._utterance_backend = ""
+        self._r2t2_handle: DesktopStreamHandle | None = None
+        self._r2t2_epoch = 0
+        self._r2t2_pcm_pending = bytearray()
+        self._r2t2_next_utt_pcm = bytearray()
+        self._r2t2_preroll: list[np.ndarray] = []
+        self._r2t2_preroll_samples = 0
+        self._r2t2_utt_buf: list[np.ndarray] = []
+        self._r2t2_utt_samples = 0
+        self._r2t2_open_mono = 0.0
+        self._r2t2_last_text = ""
+        self._r2t2_last_change_mono = 0.0
+        self._r2t2_quiet_since_mono = 0.0
+        self._r2t2_utt_peak_rms = 0.0
+        self._r2t2_noise_floor = 0.008
+        self._r2t2_barge_fired = False
+        self._r2t2_overlapped_playback = False
+        self._r2t2_finishing = False
+        self._r2t2_finalize_task: asyncio.Task | None = None
+        self._last_stream_awake_mono = 0.0
+        self.last_asr_engine = ""
+
         self.denoiser = (
             None
             if browser
@@ -188,6 +326,11 @@ class Session:
         self.moss: MossBridge | None = None
         self._moss_session_id: str = ""
         self._moss_session_ts: float = 0.0
+
+    def _track_bg(self, task: asyncio.Task) -> asyncio.Task:
+        self.bg_tasks.add(task)
+        task.add_done_callback(self.bg_tasks.discard)
+        return task
 
     def _desired_device_engine(self) -> str:
         want = self.rt.settings.get("engine", "traditional")
@@ -219,6 +362,9 @@ class Session:
         """Hot-switch a connected physical R1 between Traditional and MOSS Live."""
         if self.browser:
             return
+        self.capture_epoch += 1
+        self._final_seg_queue.clear()
+        self.reset_streaming_asr()
         want_moss = (engine == "moss-live" and self.rt.moss_ready)
         self.engine = "moss-live" if want_moss else "traditional"
         if not self.ws.closed:
@@ -263,31 +409,68 @@ class Session:
                     if not self.ws.closed:
                         await self.emit("error")
 
-        asyncio.create_task(_boot(bridge))
+        self._track_bg(asyncio.create_task(_boot(bridge)))
+
+    def _has_inflight_turn(self) -> bool:
+        try:
+            cur_task = asyncio.current_task()
+        except RuntimeError:
+            cur_task = None
+        if self.task is not None and not self.task.done() and self.task is not cur_task:
+            return True
+        if self.play_id is not None:
+            return True
+        if self.moss is not None and self.moss.has_inflight_activity():
+            return True
+        if self._final_seg_queue:
+            return True
+        if self._r2t2_finishing:
+            return True
+        fin_task = self._r2t2_finalize_task
+        if fin_task is not None and not fin_task.done() and fin_task is not cur_task:
+            return True
+        seg_worker = self._final_seg_worker
+        if seg_worker is not None and not seg_worker.done() and seg_worker is not cur_task:
+            return True
+        return False
 
     def _finish_deferred_sleep(self) -> None:
-        if not self._sleep_pending:
+        if not self._sleep_pending or self._has_inflight_turn():
             return
         self._sleep_pending = False
-        self.until = 0
+        self._mic_accept = False
+        self.capture_epoch += 1
+        self.until = 0.0
         self.vad = None
+        self.reset_streaming_asr()
         if self.denoiser is not None:
             self.denoiser.reset()
         self.array_gain = 2.0 if getattr(self.rt, "music_playing", False) else 4.0
         if self.moss is not None and not self.browser:
-            asyncio.create_task(self.close_moss(reason="sleep"))
+            self._track_bg(asyncio.create_task(self.close_moss(reason="sleep")))
 
-    async def cancel(self, reason=""):
+    async def _cancel_output(self, reason: str = "") -> None:
         if self.task:
-            self.task.cancel()
-            await asyncio.gather(self.task, return_exceptions=True)
+            task = self.task
             self.task = None
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
         if self.moss is not None and self.moss.started:
             await self.moss.interrupt(reason=reason or "interrupted")
-        if self.play_id and not self.ws.closed:
-            extra = {"reason": reason} if reason else {}
-            await self.emit("speech.cancel", **extra)
-        self.play_id = self.vad = None
+        if self.play_id:
+            self.last_playback_end_mono = time.monotonic()
+            if not self.ws.closed:
+                extra = {"reason": reason} if reason else {}
+                await self.emit("speech.cancel", **extra)
+        self.play_id = None
+
+    async def cancel(self, reason: str = ""):
+        if reason != "barge_in":
+            self.capture_epoch += 1
+            self._final_seg_queue.clear()
+            self.reset_streaming_asr()
+            self.vad = None
+        await self._cancel_output(reason=reason)
 
     async def _stream_audio_clauses(self, turn_id: str, clauses_q: asyncio.Queue):
         started = False
@@ -298,6 +481,9 @@ class Session:
             pcm = await self.rt.speak(clause)
             if not pcm:
                 continue
+            self._spoken_clauses_history.append(clause)
+            if len(self._spoken_clauses_history) > 12:
+                del self._spoken_clauses_history[:-12]
             if not started:
                 self.play_id = turn_id
                 await self.emit("speech.start", play_id=turn_id)
@@ -309,13 +495,40 @@ class Session:
             await self.emit("speech.stream_done", play_id=turn_id)
         return started
 
+    async def _transcribe_oneshot(self, audio: np.ndarray) -> tuple[str, str]:
+        models = self.rt.models
+        backend = str(self.rt.settings.get("asr_backend") or "desktop-r2t2")
+        hotwords = self.rt.settings.get("hotwords") or {}
+        if backend in ("desktop-r2t2", "desktop-qwen3") and self.rt.desktop_asr.available:
+            res = await self.rt.desktop_asr.transcribe(audio, hotwords=hotwords)
+            if res is not None:
+                return res.text, backend
+        if backend in ("desktop-r2t2", "x-asr-cpu") and getattr(models, "xasr_ready", False):
+            res = await asyncio.to_thread(models.xasr.transcribe, audio, 16000, hotwords)
+            return res.text, "x-asr-cpu"
+        if models.asr_ready:
+            text = await asyncio.to_thread(models.transcribe, audio)
+            if hotwords and text:
+                for src, dst in hotwords.items():
+                    if src and dst:
+                        text = text.replace(src, dst)
+            return text, "sensevoice-cpu"
+        return "", ""
+
     async def recognize(self, audio):
         models = self.rt.models
-        if not models.asr_ready:
-            await self.emit("error", message="未配置 SenseVoice，可直接输入文字。")
+        has_any_asr = bool(
+            models.asr_ready
+            or getattr(models, "xasr_ready", False)
+            or self.rt.desktop_asr.available
+        )
+        if not has_any_asr:
+            await self.emit("error", message="未配置语音识别引擎，可直接输入文字。")
             return
         start = time.monotonic()
-        text = await asyncio.to_thread(models.transcribe, audio)
+        text, eng = await self._transcribe_oneshot(audio)
+        if eng:
+            self.last_asr_engine = eng
         if not text:
             await self.emit("input.ignored")
             if not self.browser:
@@ -419,14 +632,17 @@ class Session:
         finally:
             if self.browser and not self.ws.closed:
                 await self.emit("turn.idle")
-            if not self.browser and not self.play_id and self.until:
-                self.until = time.monotonic() + 13
-                self.vad = None
+            if not self.browser and not self.play_id:
+                if self._sleep_pending:
+                    self._finish_deferred_sleep()
+                elif self.until:
+                    self.until = time.monotonic() + 13
+                    self.vad = None
 
     def busy(self):
         return self.play_id is not None or (self.task is not None and not self.task.done())
 
-    def _assistant_playing_audio(self) -> bool:
+    def _is_playback_active(self) -> bool:
         if self.play_id:
             return True
         moss = getattr(self, "moss", None)
@@ -434,8 +650,648 @@ class Session:
             getattr(moss, "_active_audio_started", False) or getattr(moss, "_draining_play_id", "")
         ):
             return True
+        return False
+
+    def _user_in_speech(self) -> bool:
+        vad_obj = self.vad
+        if vad_obj is not None:
+            if getattr(vad_obj, "in_speech", False) is True:
+                return True
+            checker = getattr(vad_obj, "is_speech_detected", None)
+            if callable(checker):
+                try:
+                    if checker() is True:
+                        return True
+                except Exception:
+                    pass
+        if self.xasr_session is not None and getattr(self.xasr_session, "in_speech", False):
+            return True
+        if self._r2t2_handle is not None or self._r2t2_finishing:
+            return True
+        if self._r2t2_finalize_task is not None and not self._r2t2_finalize_task.done():
+            return True
+        return False
+
+    def _assistant_playing_audio(self) -> bool:
+        if self._is_playback_active():
+            return True
         tts_end = float(getattr(self, "_last_tts_end_mono", 0.0) or 0.0)
         return tts_end > 0.0 and (time.monotonic() - tts_end) < 0.28
+
+    # ── No-VAD Streaming ASR Pipeline (Desktop R2T2 / NAS CPU X-ASR) ─────────
+
+    def _active_streaming_mode(self) -> str:
+        """Return 'desktop-r2t2' or 'x-asr-cpu' when true no-VAD streaming ASR is active, else ''.
+
+        Pins an active in-progress utterance to its chosen backend so desktop disconnect/reconnect
+        mid-sentence never silently splits or drops the utterance.
+        """
+        pinned = self._utterance_backend
+        if pinned in ("desktop-r2t2", "x-asr-cpu"):
+            return pinned
+        backend = str(self.rt.settings.get("asr_backend") or "desktop-r2t2")
+        xasr_ok = bool(getattr(self.rt.models, "xasr_ready", False))
+        if backend == "desktop-r2t2":
+            if self.rt.desktop_asr.streaming_available:
+                return "desktop-r2t2"
+            return "x-asr-cpu" if xasr_ok else ""
+        if backend == "x-asr-cpu":
+            return "x-asr-cpu" if xasr_ok else ""
+        return ""
+
+    def _build_r2t2_context(self) -> str:
+        # Empty by default so R2T2 never echoes static prompt words during low-volume onset.
+        # Only pass user-configured custom hotword targets when explicitly configured.
+        terms: list[str] = []
+        for dst in (self.rt.settings.get("hotwords") or {}).values():
+            s = str(dst or "").strip()
+            if s and s not in terms:
+                terms.append(s)
+        return ", ".join(terms[:16])
+
+    def _maybe_extend_stream_awake(self) -> None:
+        """Keep physical R1 listening window alive while user is actively speaking in streaming mode."""
+        if self.browser or not self._mic_accept or self.until <= 0.0 or self.ws.closed:
+            return
+        now = time.monotonic()
+        if (now - self._last_stream_awake_mono) < 4.0:
+            return
+        self._last_stream_awake_mono = now
+        self.until = max(self.until, now + 30.0)
+
+        async def _send_awake() -> None:
+            if not self.ws.closed and self._mic_accept:
+                try:
+                    await self.emit("awake")
+                except Exception:
+                    pass
+
+        try:
+            self._track_bg(asyncio.create_task(_send_awake()))
+        except RuntimeError:
+            pass
+
+    def reset_streaming_asr(self) -> None:
+        """Reset any active no-VAD streaming ASR state (X-ASR / Desktop R2T2) and cancel stale finalize."""
+        if self.xasr_session is not None:
+            self.xasr_session.reset()
+        self._xasr_barge_fired = False
+        self._xasr_overlapped_playback = False
+        self._utterance_backend = ""
+        fin_task = self._r2t2_finalize_task
+        self._r2t2_finalize_task = None
+        if fin_task is not None and not fin_task.done():
+            fin_task.cancel()
+        handle = self._r2t2_handle
+        self._r2t2_handle = None
+        self._r2t2_pcm_pending.clear()
+        self._r2t2_next_utt_pcm.clear()
+        self._r2t2_preroll.clear()
+        self._r2t2_preroll_samples = 0
+        self._r2t2_utt_buf.clear()
+        self._r2t2_utt_samples = 0
+        self._r2t2_open_mono = 0.0
+        self._r2t2_last_text = ""
+        self._r2t2_last_change_mono = 0.0
+        self._r2t2_quiet_since_mono = 0.0
+        self._r2t2_utt_peak_rms = 0.0
+        self._r2t2_barge_fired = False
+        self._r2t2_overlapped_playback = False
+        self._r2t2_finishing = False
+        if handle is not None:
+            try:
+                self._track_bg(asyncio.create_task(handle.cancel()))
+            except RuntimeError:
+                pass
+
+    def flush_streaming_asr_sync(self) -> bool:
+        """Flush active streaming ASR on sleep; returns True if an utterance flush was scheduled."""
+        scheduled = False
+        hotwords = self.rt.settings.get("hotwords") or {}
+        cur_epoch = self.capture_epoch
+        if self.xasr_session is not None and getattr(self.xasr_session, "_received_samples", 0) >= 800:
+            overlapped = bool(self._xasr_overlapped_playback)
+            self._xasr_overlapped_playback = False
+            self._utterance_backend = ""
+            items = self.xasr_session.flush(hotwords=hotwords)
+            now = time.monotonic()
+            for res, seg in items:
+                self._enqueue_final_segment(
+                    seg,
+                    vad_stop_mono=now,
+                    prebuilt_asr=res,
+                    prebuilt_engine="x-asr-cpu",
+                    capture_epoch=cur_epoch,
+                    overlapped_playback=overlapped,
+                )
+                scheduled = True
+        if self._r2t2_finishing:
+            return True
+        if self._r2t2_handle is not None and (self._r2t2_last_text or self._r2t2_utt_samples >= 4800):
+            self._schedule_r2t2_finalize(time.monotonic())
+            scheduled = True
+        elif self._r2t2_handle is not None:
+            self.reset_streaming_asr()
+        return scheduled
+
+    def _schedule_r2t2_finalize(self, stop_mono: float) -> None:
+        if self._r2t2_finishing:
+            return
+        task = asyncio.create_task(self._finalize_r2t2_stream(stop_mono))
+        self._r2t2_finalize_task = task
+        self._track_bg(task)
+
+    async def _maybe_streaming_barge_in(self, text: str, *, fired_attr: str) -> None:
+        if (
+            getattr(self, fired_attr, False)
+            or not self.rt.settings.get("barge_in", True)
+            or not self._is_playback_active()
+            or not text
+        ):
+            return
+        spoken = list(self._spoken_clauses_history[-6:])
+        verdict = classify_barge_in_text(text, spoken, min_words=3)
+        if verdict["action"] in ("stop", "interrupt"):
+            setattr(self, fired_attr, True)
+            await self.cancel(reason="barge_in")
+
+    async def _on_r2t2_delta(self, data: dict) -> None:
+        text = str(data.get("text") or "").strip()
+        if not text:
+            return
+        now = time.monotonic()
+        self._maybe_extend_stream_awake()
+        if text != self._r2t2_last_text:
+            self._r2t2_last_text = text
+            self._r2t2_last_change_mono = now
+            await self._maybe_streaming_barge_in(text, fired_attr="_r2t2_barge_fired")
+
+    async def _failover_r2t2_to_local(self, reason: str, *, playback_active: bool = False) -> None:
+        """Fail over an active R2T2 utterance to local CPU X-ASR/SenseVoice without losing PCM."""
+        if self._r2t2_finishing:
+            return
+        handle = self._r2t2_handle
+        if handle is None:
+            return
+        self._r2t2_handle = None
+        utt_epoch = self._r2t2_epoch
+        overlapped = bool(self._r2t2_overlapped_playback)
+        seg = np.concatenate(self._r2t2_utt_buf) if self._r2t2_utt_buf else np.zeros(0, dtype=np.float32)
+        self._r2t2_utt_buf.clear()
+        self._r2t2_utt_samples = 0
+        self._r2t2_pcm_pending.clear()
+        self._r2t2_last_text = ""
+        self._r2t2_last_change_mono = 0.0
+        self._r2t2_quiet_since_mono = 0.0
+        self._r2t2_open_mono = 0.0
+        self._r2t2_utt_peak_rms = 0.0
+        self._r2t2_barge_fired = False
+        self._r2t2_overlapped_playback = False
+        try:
+            await handle.cancel()
+        except Exception:
+            pass
+        if seg.size < 800:
+            self._utterance_backend = ""
+            return
+        if getattr(self.rt.models, "xasr_ready", False):
+            self._utterance_backend = "x-asr-cpu"
+            self._xasr_overlapped_playback = overlapped
+            raw_i16 = np.clip(seg * 32768.0, -32768, 32767).astype("<i2").tobytes()
+            await self._handle_xasr_stream_pcm(raw_i16, playback_active=playback_active)
+        else:
+            self._utterance_backend = ""
+            self._enqueue_final_segment(
+                seg,
+                vad_stop_mono=time.monotonic(),
+                capture_epoch=utt_epoch,
+                overlapped_playback=overlapped,
+            )
+
+    async def _finalize_r2t2_stream(self, stop_mono: float) -> None:
+        if self._r2t2_finishing:
+            return
+        handle = self._r2t2_handle
+        if handle is None:
+            return
+        self._r2t2_finishing = True
+        self._r2t2_handle = None
+        utt_epoch = self._r2t2_epoch
+        overlapped = self._r2t2_overlapped_playback
+        pending_tail = bytes(self._r2t2_pcm_pending)
+        self._r2t2_pcm_pending.clear()
+        seg = np.concatenate(self._r2t2_utt_buf) if self._r2t2_utt_buf else np.zeros(0, dtype=np.float32)
+        self._r2t2_utt_buf.clear()
+        self._r2t2_utt_samples = 0
+        self._r2t2_preroll.clear()
+        self._r2t2_preroll_samples = 0
+        self._r2t2_last_text = ""
+        self._r2t2_last_change_mono = 0.0
+        self._r2t2_quiet_since_mono = 0.0
+        self._r2t2_open_mono = 0.0
+        self._r2t2_utt_peak_rms = 0.0
+        self._r2t2_barge_fired = False
+        self._r2t2_overlapped_playback = False
+        replay_next = b""
+        try:
+            if pending_tail and not handle.failed:
+                await handle.feed_pcm16(pending_tail)
+            fin = await handle.finish(timeout=2.0)
+
+            # Drop stale result if a new wake/reset/sleep bumped capture_epoch while awaiting finish
+            if utt_epoch != self.capture_epoch:
+                return
+            if seg.size < 800:
+                return
+
+            hotwords = self.rt.settings.get("hotwords") or {}
+            if fin is not None and fin.get("ok") is True:
+                # Explicit valid final from GPU: respect empty string (e.g. context echo / silence)
+                raw_text = str(fin.get("text") or "").strip()
+                if not raw_text:
+                    return
+                asr_ms = int(fin.get("asr_ms") or 0)
+                clean = raw_text
+                for src, dst in hotwords.items():
+                    if src and dst:
+                        clean = clean.replace(src, dst)
+                res = AsrResult(
+                    text=clean,
+                    raw_text=raw_text,
+                    emotion=None,
+                    emotion_raw="R2T2_OK",
+                    language="zh-en",
+                    event="SPEECH",
+                    elapsed_ms=asr_ms,
+                    seg_sec=float(seg.size) / 16000.0,
+                    seg_rms=float(np.sqrt(np.mean(seg * seg))),
+                    seg_peak=float(np.max(np.abs(seg))),
+                )
+                self._enqueue_final_segment(
+                    seg,
+                    vad_stop_mono=stop_mono,
+                    prebuilt_asr=res,
+                    prebuilt_engine="desktop-r2t2",
+                    capture_epoch=utt_epoch,
+                    overlapped_playback=overlapped,
+                )
+            else:
+                # Transport failure / timeout: fallback to local CPU ASR using captured PCM
+                fallback_res: AsrResult | None = None
+                fallback_eng = "sensevoice-cpu"
+                if getattr(self.rt.models, "xasr_ready", False):
+                    fallback_res = await asyncio.to_thread(self.rt.models.xasr.transcribe, seg, 16000, hotwords)
+                    fallback_eng = "x-asr-cpu"
+                elif self.rt.models.asr_ready:
+                    t0 = time.perf_counter()
+                    raw = await asyncio.to_thread(self.rt.models.transcribe, seg)
+                    clean = raw
+                    for src, dst in hotwords.items():
+                        if src and dst:
+                            clean = clean.replace(src, dst)
+                    fallback_res = AsrResult(
+                        text=clean,
+                        raw_text=raw,
+                        emotion=None,
+                        emotion_raw="SV_OK" if clean else "EMO_UNKNOWN",
+                        language="zh",
+                        event="SPEECH" if clean else "NOSPEECH",
+                        elapsed_ms=int((time.perf_counter() - t0) * 1000),
+                        seg_sec=float(seg.size) / 16000.0,
+                        seg_rms=float(np.sqrt(np.mean(seg * seg))),
+                        seg_peak=float(np.max(np.abs(seg))),
+                    )
+                if utt_epoch != self.capture_epoch:
+                    return
+                if fallback_res is not None and fallback_res.text:
+                    self._enqueue_final_segment(
+                        seg,
+                        vad_stop_mono=stop_mono,
+                        prebuilt_asr=fallback_res,
+                        prebuilt_engine=fallback_eng,
+                        capture_epoch=utt_epoch,
+                        overlapped_playback=overlapped,
+                    )
+        except asyncio.CancelledError:
+            await handle.cancel()
+            raise
+        finally:
+            self._r2t2_finishing = False
+            if self._r2t2_finalize_task is asyncio.current_task():
+                self._r2t2_finalize_task = None
+            if self._utterance_backend == "desktop-r2t2":
+                self._utterance_backend = ""
+            if self._r2t2_next_utt_pcm:
+                if utt_epoch == self.capture_epoch and self._mic_accept and (self.until > 0.0 or self._is_playback_active()):
+                    replay_next = bytes(self._r2t2_next_utt_pcm)
+                self._r2t2_next_utt_pcm.clear()
+            if self._sleep_pending:
+                self._finish_deferred_sleep()
+        if replay_next:
+            await self._route_streaming_pcm(replay_next)
+
+    async def _route_streaming_pcm(self, pcm_bytes: bytes) -> None:
+        stream_mode = self._active_streaming_mode()
+        playback_active = self._is_playback_active()
+        if stream_mode == "desktop-r2t2":
+            await self._handle_r2t2_stream_pcm(pcm_bytes, playback_active=playback_active)
+        elif stream_mode == "x-asr-cpu":
+            await self._handle_xasr_stream_pcm(pcm_bytes, playback_active=playback_active)
+
+    async def _handle_r2t2_stream_pcm(self, raw_bytes: bytes, *, playback_active: bool) -> None:
+        if not raw_bytes:
+            return
+        even = len(raw_bytes) - (len(raw_bytes) % 2)
+        if even <= 0:
+            return
+        pcm_slice = raw_bytes[:even]
+        f32 = np.frombuffer(pcm_slice, dtype="<i2").astype(np.float32) / 32768.0
+        raw_rms = float(np.sqrt(np.mean(f32 * f32))) if f32.size else 0.0
+        now = time.monotonic()
+
+        if self._r2t2_finishing:
+            # Buffer next-utterance audio during finish instead of dropping onset syllables (capped at 4s)
+            if len(self._r2t2_next_utt_pcm) + len(pcm_slice) <= 16000 * 2 * 4:
+                self._r2t2_next_utt_pcm.extend(pcm_slice)
+            return
+
+        # Adaptive ambient noise floor tracker (critical for R1 4mic-aec 4x-5x gain where
+        # room background RMS can sit at 0.015-0.035 and would defeat any fixed silence threshold)
+        nf = float(self._r2t2_noise_floor or 0.008)
+        if self._r2t2_handle is None:
+            alpha = 0.08 if raw_rms <= nf * 1.4 else 0.015
+            nf = (1.0 - alpha) * nf + alpha * raw_rms
+        elif raw_rms < nf * 1.2:
+            nf = 0.96 * nf + 0.04 * raw_rms
+        nf = max(0.003, min(0.060, nf))
+        self._r2t2_noise_floor = nf
+
+        if self._r2t2_handle is None:
+            self._r2t2_preroll.append(f32)
+            self._r2t2_preroll_samples += f32.size
+            while self._r2t2_preroll_samples > 5120 and len(self._r2t2_preroll) > 1:
+                dropped = self._r2t2_preroll.pop(0)
+                self._r2t2_preroll_samples -= dropped.size
+            open_thr = max(0.020, nf * 2.4) if playback_active else max(0.008, nf * 2.0)
+            if raw_rms < open_thr:
+                return
+            open_epoch = self.capture_epoch
+            handle = await self.rt.desktop_asr.start_stream(
+                context=self._build_r2t2_context(),
+                language="",
+                chunk_ms=160,
+                lookahead_ms=160,
+                unfixed_token_num=1,
+                on_delta=self._on_r2t2_delta,
+                on_error=lambda reason: self._failover_r2t2_to_local(
+                    reason, playback_active=self._is_playback_active()
+                ),
+            )
+            if open_epoch != self.capture_epoch or not self._mic_accept or self._r2t2_finishing:
+                if handle is not None:
+                    await handle.cancel()
+                return
+            if handle is None:
+                if getattr(self.rt.models, "xasr_ready", False):
+                    self._utterance_backend = "x-asr-cpu"
+                    preroll_i16 = np.clip(np.concatenate(self._r2t2_preroll) * 32768.0, -32768, 32767).astype("<i2").tobytes()
+                    self._r2t2_preroll.clear()
+                    self._r2t2_preroll_samples = 0
+                    await self._handle_xasr_stream_pcm(preroll_i16, playback_active=playback_active)
+                return
+            self._utterance_backend = "desktop-r2t2"
+            self._r2t2_handle = handle
+            self._r2t2_epoch = open_epoch
+            self._r2t2_open_mono = now
+            self._r2t2_last_text = ""
+            self._r2t2_last_change_mono = now
+            self._r2t2_quiet_since_mono = 0.0
+            self._r2t2_utt_peak_rms = raw_rms
+            self._r2t2_barge_fired = False
+            self._r2t2_overlapped_playback = bool(playback_active)
+            self._r2t2_utt_buf = list(self._r2t2_preroll)
+            self._r2t2_utt_samples = self._r2t2_preroll_samples
+            preroll_i16 = np.clip(np.concatenate(self._r2t2_preroll) * 32768.0, -32768, 32767).astype("<i2").tobytes()
+            self._r2t2_preroll.clear()
+            self._r2t2_preroll_samples = 0
+            self._r2t2_pcm_pending.extend(preroll_i16)
+        else:
+            if playback_active:
+                self._r2t2_overlapped_playback = True
+            self._r2t2_utt_peak_rms = max(self._r2t2_utt_peak_rms, raw_rms)
+            self._r2t2_utt_buf.append(f32)
+            self._r2t2_utt_samples += f32.size
+            self._r2t2_pcm_pending.extend(pcm_slice)
+
+        # Adaptive quiet threshold: tracks room noise floor AND drops below utterance speech peak
+        peak_rms = float(self._r2t2_utt_peak_rms or raw_rms)
+        quiet_thr = max(0.015, nf * 1.55, peak_rms * 0.28)
+        if raw_rms >= quiet_thr:
+            self._r2t2_quiet_since_mono = 0.0
+            self._maybe_extend_stream_awake()
+        elif self._r2t2_quiet_since_mono == 0.0:
+            self._r2t2_quiet_since_mono = now
+
+        # Push in 160ms (5120 bytes) chunks matching R2T2 BF16 chunk_ms=160
+        while len(self._r2t2_pcm_pending) >= 5120 and self._r2t2_handle is not None:
+            chunk_bytes = bytes(self._r2t2_pcm_pending[:5120])
+            del self._r2t2_pcm_pending[:5120]
+            ok = await self._r2t2_handle.feed_pcm16(chunk_bytes)
+            if not ok:
+                await self._failover_r2t2_to_local("feed_failed", playback_active=playback_active)
+                return
+
+        # Hard 15s cap applies unconditionally (even if model emitted no text) to bound memory
+        if self._r2t2_handle is not None and self._r2t2_utt_samples >= 16000 * 15:
+            if self._r2t2_last_text:
+                self._schedule_r2t2_finalize(now)
+            else:
+                await self._failover_r2t2_to_local("no_text_max_duration", playback_active=playback_active)
+            return
+
+        # Pure streaming endpointing (NO Silero VAD): text stability + adaptive quiet check
+        if self._r2t2_handle is not None:
+            if self._r2t2_last_text:
+                endpoint_s = max(0.48, float(self.rt.settings.get("vad_silence_s", 0.48)))
+                ends_punct = self._r2t2_last_text[-1] in "。！？.!?"
+                if ends_punct and raw_rms < quiet_thr:
+                    endpoint_s = min(endpoint_s, 0.36)
+                text_stable_for = now - self._r2t2_last_change_mono
+                quiet_for = (now - self._r2t2_quiet_since_mono) if self._r2t2_quiet_since_mono > 0.0 else 0.0
+                quiet_ok = quiet_for >= min(endpoint_s, 0.38)
+                ceiling_s = 1.1 if ends_punct else 1.4
+                if (text_stable_for >= endpoint_s and quiet_ok) or text_stable_for >= ceiling_s:
+                    self._schedule_r2t2_finalize(now)
+            else:
+                quiet_for = (now - self._r2t2_quiet_since_mono) if self._r2t2_quiet_since_mono > 0.0 else 0.0
+                if (now - self._r2t2_open_mono) >= 1.8 and (quiet_for >= 0.9 or (now - self._r2t2_open_mono) >= 3.2):
+                    self.reset_streaming_asr()
+
+    async def _handle_xasr_stream_pcm(self, raw_bytes: bytes, *, playback_active: bool) -> None:
+        if not raw_bytes:
+            return
+        desired_sil = round(max(0.55, float(self.rt.settings.get("vad_silence_s", 0.55))), 2)
+        if self.xasr_session is None:
+            self.xasr_session = await asyncio.to_thread(XAsrStreamSession, self.rt.models.xasr, desired_sil)
+        elif (
+            desired_sil != self.xasr_session.silence_s
+            or getattr(self.xasr_session, "_pending_silence_s", None) not in (None, desired_sil)
+        ):
+            await asyncio.to_thread(self.xasr_session.reconfigure, desired_sil)
+        if playback_active:
+            self._xasr_overlapped_playback = True
+        cur_epoch = self.capture_epoch
+        hotwords = self.rt.settings.get("hotwords") or {}
+        async with self._xasr_lock:
+            events = await asyncio.to_thread(
+                self.xasr_session.feed_pcm16,
+                raw_bytes,
+                hotwords=hotwords,
+            )
+            # Drop stale worker result if reset_streaming_asr() bumped generation mid-flight
+            if events.get("generation") != self.xasr_session.generation:
+                return
+        now = time.monotonic()
+        if events["speech_started"] or self.xasr_session.in_speech:
+            self._utterance_backend = "x-asr-cpu"
+        if events["speech_started"]:
+            self._xasr_barge_fired = False
+            self._maybe_extend_stream_awake()
+        if events["partial_changed"] and events["partial_text"]:
+            self._maybe_extend_stream_awake()
+            if playback_active:
+                await self._maybe_streaming_barge_in(events["partial_text"], fired_attr="_xasr_barge_fired")
+        if events["final_items"]:
+            overlapped = bool(self._xasr_overlapped_playback)
+            self._xasr_barge_fired = False
+            self._xasr_overlapped_playback = False
+            self._utterance_backend = ""
+            ep_ts = float(events.get("endpoint_mono") or now)
+            for res, seg in events["final_items"]:
+                self._enqueue_final_segment(
+                    seg,
+                    vad_stop_mono=ep_ts,
+                    prebuilt_asr=res,
+                    prebuilt_engine="x-asr-cpu",
+                    capture_epoch=cur_epoch,
+                    overlapped_playback=overlapped,
+                )
+
+    def _enqueue_final_segment(
+        self,
+        seg_f32: np.ndarray,
+        *,
+        vad_stop_mono: float = 0.0,
+        prebuilt_asr: AsrResult | None = None,
+        prebuilt_engine: str = "",
+        capture_epoch: int | None = None,
+        overlapped_playback: bool = False,
+    ) -> None:
+        ts = vad_stop_mono or time.monotonic()
+        ep = self.capture_epoch if capture_epoch is None else capture_epoch
+        self._final_seg_queue.append((seg_f32, ts, prebuilt_asr, prebuilt_engine, ep, bool(overlapped_playback)))
+        if self._final_seg_worker is None or self._final_seg_worker.done():
+            self._final_seg_worker = self._track_bg(asyncio.create_task(self._final_segment_consumer()))
+
+    async def _final_segment_consumer(self) -> None:
+        try:
+            while self._final_seg_queue and not self.ws.closed:
+                seg, vad_stop_mono, prebuilt_asr, prebuilt_engine, item_epoch, overlapped = self._final_seg_queue.pop(0)
+                if item_epoch != self.capture_epoch:
+                    continue
+                try:
+                    await self._handle_final_speech(
+                        seg,
+                        vad_stop_mono=vad_stop_mono,
+                        prebuilt_asr=prebuilt_asr,
+                        prebuilt_engine=prebuilt_engine,
+                        capture_epoch=item_epoch,
+                        overlapped_playback=overlapped,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    if not self.ws.closed:
+                        await self.emit("error", message="请求失败，请检查模型、接口或语音合成配置。")
+        except asyncio.CancelledError:
+            return
+        finally:
+            if self._final_seg_worker is asyncio.current_task():
+                self._final_seg_worker = None
+            if self._sleep_pending:
+                self._finish_deferred_sleep()
+
+    async def _handle_final_speech(
+        self,
+        seg_f32: np.ndarray,
+        *,
+        vad_stop_mono: float = 0.0,
+        prebuilt_asr: AsrResult | None = None,
+        prebuilt_engine: str = "",
+        capture_epoch: int | None = None,
+        overlapped_playback: bool = False,
+    ) -> None:
+        if capture_epoch is not None and capture_epoch != self.capture_epoch:
+            return
+        if prebuilt_asr is not None:
+            res = prebuilt_asr
+            used_engine = prebuilt_engine or "streaming"
+        else:
+            text, used_engine = await self._transcribe_oneshot(seg_f32)
+            if capture_epoch is not None and capture_epoch != self.capture_epoch:
+                return
+            res = AsrResult(
+                text=text,
+                raw_text=text,
+                seg_sec=float(seg_f32.size) / 16000.0 if seg_f32.size else 0.0,
+                seg_rms=float(np.sqrt(np.mean(seg_f32 * seg_f32))) if seg_f32.size else 0.0,
+                seg_peak=float(np.max(np.abs(seg_f32))) if seg_f32.size else 0.0,
+            )
+
+        if used_engine:
+            self.last_asr_engine = used_engine
+
+        text = (res.text or "").strip()
+        if not text or is_degenerate_transcript(text, float(res.seg_sec or 0.0)):
+            if not self.ws.closed:
+                await self.emit("input.ignored")
+            return
+
+        # Dedicated last_playback_end_mono (never polluted by user ASR completion timestamp)
+        last_pb = float(self.last_playback_end_mono or 0.0)
+        near_playback = (
+            overlapped_playback
+            or self._is_playback_active()
+            or (last_pb > 0.0 and (time.monotonic() - last_pb) < 1.2)
+        )
+        if near_playback and self._spoken_clauses_history:
+            echo_res = check_echo_against_clauses(text, self._spoken_clauses_history[-6:])
+            if echo_res["is_echo"]:
+                if not self.ws.closed:
+                    await self.emit("input.ignored")
+                return
+            if echo_res["residual"]:
+                text = echo_res["residual"]
+
+        # Suppress overlapping backchannel / echo turns while assistant is speaking
+        if overlapped_playback and self._is_playback_active():
+            barge_verdict = classify_barge_in_text(text, list(self._spoken_clauses_history[-6:]), min_words=3)
+            if barge_verdict["action"] in ("backchannel", "echo"):
+                if not self.ws.closed:
+                    await self.emit("input.ignored")
+                return
+
+        if capture_epoch is not None and capture_epoch != self.capture_epoch:
+            return
+
+        if self.busy():
+            await self.cancel(reason="barge_in")
+            if capture_epoch is not None and capture_epoch != self.capture_epoch:
+                return
+
+        self.task = asyncio.create_task(self.run_turn(self.respond, text[:500]))
+
+    # ── Mic Array Normalization / Denoising & Frame Routing ──────────────────
 
     def _normalize_array_pcm(self, data: bytes, *, tts_protect: bool = False) -> bytes:
         if self.mic_mode != "4mic-aec":
@@ -479,7 +1335,7 @@ class Session:
             return
 
         if not self.browser and self.engine == "moss-live":
-            if time.monotonic() < self.until and 0 < len(data) <= 8192 and not len(data) % 2:
+            if self._mic_accept and time.monotonic() < self.until and 0 < len(data) <= 8192 and not len(data) % 2:
                 if self.moss is None and not self._moss_boot_failed:
                     self._start_device_moss()
                 if self.moss is not None:
@@ -489,9 +1345,9 @@ class Session:
             return
 
         models = self.rt.models
-        if self.busy():
-            return
         if self.browser:
+            if self.busy():
+                return
             if data.startswith(b"KWS1"):
                 word = ""
                 if models.kws_ready:
@@ -500,9 +1356,35 @@ class Session:
                 await self.emit("wake.result", unavailable=not models.kws_ready, word=word)
             else:
                 self.task = asyncio.create_task(self.run_turn(self.recognize, samples(data)))
-        elif time.monotonic() < self.until and 0 < len(data) <= 8192 and not len(data) % 2:
-            if not models.vad_ready or not models.asr_ready:
-                self.until = 0
+            return
+
+        if not self._mic_accept or not (0 < len(data) <= 8192) or (len(data) % 2):
+            return
+
+        stream_mode = self._active_streaming_mode()
+        if stream_mode in ("desktop-r2t2", "x-asr-cpu"):
+            playback_active = self._is_playback_active()
+            if time.monotonic() >= self.until and not playback_active:
+                return
+            processed = await self._process_array_pcm(data)
+            if not processed:
+                return
+            if stream_mode == "desktop-r2t2":
+                await self._handle_r2t2_stream_pcm(processed, playback_active=playback_active)
+            else:
+                await self._handle_xasr_stream_pcm(processed, playback_active=playback_active)
+            return
+
+        if self.busy():
+            return
+        if time.monotonic() < self.until:
+            has_asr = bool(
+                models.asr_ready
+                or self.rt.desktop_asr.available
+                or getattr(models, "xasr_ready", False)
+            )
+            if not models.vad_ready or not has_asr:
+                self.until = 0.0
                 await self.emit("error")
                 await self.emit("voice.exit")
                 return
@@ -528,19 +1410,29 @@ class Session:
         elif kind == "playback.ended":
             pid = str(cmd.get("play_id") or "")
             if self.moss is not None and self.moss.owns_play_id(pid):
+                self.last_playback_end_mono = time.monotonic()
                 await self.moss.handle_client_playback_ended(pid)
                 if not self.browser and self.until and not self._sleep_pending:
                     # Match R1's unified 10s post-reply follow-up window (+3s server safety margin).
                     self.until = time.monotonic() + 13
             elif self.play_id and pid == self.play_id:
+                now = time.monotonic()
                 self.play_id = None
-                self._last_tts_end_mono = time.monotonic()
-                if self.until:
-                    self.until = time.monotonic() + 13
+                self._last_tts_end_mono = now
+                self.last_playback_end_mono = now
+                if self._sleep_pending:
+                    self._finish_deferred_sleep()
+                elif self.until:
+                    self.until = now + 13
         elif not self.browser and kind == "wake":
+            self.capture_epoch += 1
+            self._mic_accept = True
             self._sleep_pending = False
             self._moss_boot_failed = False
             self._last_tts_end_mono = 0.0
+            self.last_playback_end_mono = 0.0
+            self._final_seg_queue.clear()
+            self.reset_streaming_asr()
             if self.denoiser is not None:
                 self.denoiser.reset()
             self.array_gain = 2.0 if getattr(self.rt, "music_playing", False) else 4.0
@@ -564,18 +1456,26 @@ class Session:
                 self.until = time.monotonic() + 18
                 await self.emit("awake")
         elif not self.browser and kind == "sleep":
+            self._mic_accept = False
             if self.denoiser is not None:
                 self.denoiser.reset()
             self.array_gain = 2.0 if getattr(self.rt, "music_playing", False) else 4.0
-            if self.moss is not None and self.moss.has_inflight_activity():
+            if self.engine == "traditional":
+                stream_flushed = self.flush_streaming_asr_sync()
+                if stream_flushed:
+                    self._sleep_pending = True
+                    self.until = max(self.until, time.monotonic() + 30)
+                    return
+            if self._has_inflight_turn():
                 self._sleep_pending = True
                 self.until = max(self.until, time.monotonic() + 30)
                 return
             self._sleep_pending = False
+            self.capture_epoch += 1
             await self.close_moss(reason="sleep")
             await self.cancel()
             self.messages.clear()
-            self.until = 0
+            self.until = 0.0
             self.vad = None
         elif self.browser and kind == "moss.start":
             if not self.rt.moss_ready:
@@ -650,3 +1550,8 @@ class Session:
                 self.denoiser.close()
             await self.close_moss(reason="disconnect")
             await self.cancel()
+            if self.bg_tasks:
+                for t in list(self.bg_tasks):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*list(self.bg_tasks), return_exceptions=True)

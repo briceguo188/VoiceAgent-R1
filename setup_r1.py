@@ -44,6 +44,7 @@ def initialize(directory, address):
         "host.txt": f"{ip}:8443".encode(),
         "admin": secrets.token_hex(32).encode(),
         "pair": secrets.token_hex(32).encode(),
+        "asr": secrets.token_hex(32).encode(),
     }
     for name, data in files.items():
         with os.fdopen(os.open(directory / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
@@ -53,10 +54,41 @@ def initialize(directory, address):
     print("Read private/admin locally to log in. Keep private/ outside version control.")
 
 
+def init_asr_token(directory):
+    """Safely generate an independent 64-hex private/asr token on an existing installation."""
+    if not directory.is_dir():
+        raise FileNotFoundError("private/ does not exist; run python setup_r1.py first")
+    existing = set()
+    for key_name in ("admin", "pair"):
+        key_path = directory / key_name
+        if key_path.is_file():
+            existing.add(key_path.read_text().strip())
+    token = secrets.token_hex(32)
+    while token in existing:
+        token = secrets.token_hex(32)
+    with os.fdopen(os.open(directory / "asr", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as out:
+        out.write(token.encode())
+    print("Created private/asr for the optional desktop GPU ASR bridge. Keep private/ outside version control.")
+    return token
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--bind", default="127.0.0.1", help="Use this server's private IPv4 for a real R1")
+    parser.add_argument(
+        "--init-asr",
+        action="store_true",
+        help="Generate only private/asr on an existing installation without touching other keys",
+    )
+    args = parser.parse_args()
     try:
-        initialize(PRIVATE, parser.parse_args().bind)
+        if args.init_asr:
+            init_asr_token(PRIVATE)
+        else:
+            initialize(PRIVATE, args.bind)
+    except FileNotFoundError as exc:
+        parser.error(str(exc))
     except FileExistsError:
+        if args.init_asr:
+            parser.error("private/asr already exists; refusing to overwrite desktop ASR token")
         parser.error("private/ already exists; refusing to overwrite pairing or signing keys")

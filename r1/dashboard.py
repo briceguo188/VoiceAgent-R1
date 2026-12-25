@@ -13,7 +13,7 @@ from .audio import samples, waveform
 from .denoiser import DENOISE_MODES, MODEL_SPECS
 from .moss_bridge import VALID_SCENARIOS
 from .moss_client import BUILTIN_MOSS_VOICES, DEFAULT_MOSS_VOICE_ID, fetch_moss_voices
-from .session import Session
+from .session import VALID_ASR_BACKENDS, Session
 
 ASSETS = Path(__file__).parent / "console"
 PUBLIC = {"index.html", "app.css", "app.js", "icons.svg", "speaker.svg",
@@ -39,6 +39,8 @@ def valid(key, value):
         return value in [v["id"] for v in VOICES]
     if key == "engine":
         return value in ("traditional", "moss-live")
+    if key == "asr_backend":
+        return value in VALID_ASR_BACKENDS
     if key == "moss_voice_id":
         return isinstance(value, str) and bool(_VOICE_ID_RE.fullmatch(value))
     if key == "moss_scenario_preset":
@@ -138,6 +140,7 @@ class Dashboard:
         session = rt.device
         connected = bool(session and not session.ws.closed)
         moss_voices = BUILTIN_MOSS_VOICES
+        asr_st = rt.effective_asr_status()
         return web.json_response({
             "config": rt.settings,
             "voices": {"edge_voice": VOICES, "moss_voice_id": moss_voices},
@@ -153,7 +156,15 @@ class Dashboard:
             "uptime": int(time.monotonic() - self.started),
             "members": {name: len(vectors) for name, vectors in rt.models.members.items()},
             "services": {
-                "asr": rt.models.asr_ready,
+                "asr": asr_st["asr_ready"],
+                "xasr": asr_st["xasr_ready"],
+                "sensevoice": asr_st["sensevoice_ready"],
+                "desktop_asr": asr_st["desktop_connected"],
+                "desktop_streaming": asr_st["desktop_streaming"],
+                "asr_backend_configured": asr_st["configured"],
+                "asr_backend_active": asr_st["active"],
+                "asr_model": asr_st["asr_model"],
+                "asr_degraded": asr_st["degraded"],
                 "vad": rt.models.vad_ready,
                 "tts": rt.tts_ready,
                 "tts_mode": "openai" if rt.tts_url else ("edge" if rt.online_tts else "off"),
@@ -193,6 +204,10 @@ class Dashboard:
                     voice_id=changes.get("moss_voice_id"),
                     scenario_preset=changes.get("moss_scenario_preset"),
                 )
+            if "vad_silence_s" in changes and getattr(device, "xasr_session", None) is not None:
+                await asyncio.to_thread(device.xasr_session.reconfigure, max(0.55, float(changes["vad_silence_s"])))
+            if "vad_threshold" in changes or "vad_silence_s" in changes:
+                device.vad = None
         return web.json_response(self.runtime.settings)
 
     async def enroll(self, request):

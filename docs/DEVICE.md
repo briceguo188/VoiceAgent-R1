@@ -11,10 +11,10 @@ set -a; . ./.env; set +a   # 手动前台启动需先导入；r1_server.py 不�
 python r1_server.py
 ```
 
-- 把 `<网关的私有IPv4>` 替换为网关电脑或 NAS 的局域网 IP（不是音箱 IP）。HTTPS 与 WSS 共用 `8443` 端口。
+- 把 `<网关的私有IPv4>` 替换为网关电脑或 NAS 的局域网 IP（不是音箱 IP）。HTTPS 与 WSS 共用 `8443` 端口；`setup_r1.py` 会自动生成三份互相独立的 64 位十六进制令牌：`private/admin`（控制台）、`private/pair`（音箱）与 `private/asr`（桌面 GPU 反向 ASR 通道）。
 - `.env` 文件供 `deploy/systemd/voice-r1.service.example` 的 `EnvironmentFile` 自动读取；在 Windows PowerShell 手动启动时，请直接用 `$env:MOSS_API_KEY = '...'` 等方式设置当前进程环境变量。
 - 生产环境建议在 Linux / NAS 上使用 `systemd` 托管常驻，见下方第 5 节。
-- 若使用 **MOSS Live 1.1 全双工**，配置 `MOSS_API_KEY`（并可选设置 `R1_DEFAULT_ENGINE=moss-live`）；控制台与 3D 模拟器支持随时在「传统半双工」与「MOSS Live 全双工」之间热切换。
+- 若使用 **MOSS Live 1.1 全双工**，配置 `MOSS_API_KEY`（并可选设置 `R1_DEFAULT_ENGINE=moss-live`）；控制台与 3D 模拟器支持随时在「传统半双工」与「MOSS Live 全双工」之间热切换。传统半双工模式的无 VAD 流式 ASR（NAS CPU `X-ASR` 与桌面 GPU `Confucius4-R2T2-1.7B` 反向通道）配置见下方第 6 节。
 
 ## 2. 在 Windows 构建 R1 客户端 APK
 
@@ -106,13 +106,71 @@ sudo systemctl enable --now voice-r1.service voice-r1-array.service
 > **重要：Android 5.1 单 TCP ADB 连接限制**
 > 斐讯 R1（Android 5.1）同一时间只允许**一个** TCP ADB 客户端连接。一旦网关机启动了 `voice-r1-array.service`，该服务会持续持有与音箱 `:5555` 的 ADB 会话。之后从另一台电脑直接 `adb connect <音箱IP>:5555` 会失败或互踢；如需升级 APK、查 `logcat` 或执行 `pm` 命令，请先在网关机临时停止 `sudo systemctl stop voice-r1-array.service`（或直接登录网关机复用其 `adb`），操作完毕再启动服务。
 
-## 6. 本地音乐
+## 6. 传统模式流式 ASR 部署（NAS CPU 与桌面 GPU 反向通道）
+
+传统半双工模式默认按 `desktop-r2t2 → x-asr-cpu → sensevoice-cpu` 自动降级，可在 `.env` 中通过 `R1_ASR_BACKEND` 设置默认引擎，或在控制台「语音识别引擎」下拉框随时切换或回退至旧版 `sensevoice-cpu`（Silero VAD + SenseVoice）。
+
+### 6.1 NAS / 本机 CPU 无 VAD 流式识别（`x-asr-cpu`）
+
+适用于直接运行在低功耗 NAS（如 N150）或无独显主机上的常驻识别，无需 Silero VAD：
+
+1. 从 `sherpa-onnx` 上游获取 `X-ASR 480ms int8` 流式 Zipformer Transducer 模型文件，放入网关目录 `models/x-asr-480ms-int8/`（或解压后的 `models/sherpa-onnx-x-asr-480ms-streaming-zipformer-transducer-zh-en-punct-int8-*` 目录，亦可通过环境变量 `R1_XASR_DIR` 指定路径），目录内包含：
+   - `encoder.int8.onnx`
+   - `decoder.onnx`
+   - `joiner.int8.onnx`
+   - `tokens.txt`
+2. 启动网关后即自动发现；`LocalXAsrEngine` 默认使用 `num_threads=2` 并开启 Transducer 内置端点检测，支持通过控制台静默判停滑块热更新端点超时，无需重启。
+3. 如需保留传统回退能力，可将 `models/sensevoice/{model.int8.onnx,tokens.txt}` 与 `models/silero_vad.onnx` 一并放入 `models/`；仅用 CPU 时可在 `.env` 设置 `R1_ASR_BACKEND=x-asr-cpu`（或回退 `sensevoice-cpu`）。
+
+### 6.2 桌面 GPU 流式识别（`desktop-r2t2`，Confucius4-R2T2-1.7B + 零显存反向通道）
+
+适用于局域网内另有独立 GPU 电脑的协同部署：GPU 电脑上以单实例模式（Windows 命名互斥锁防重复加载）仅在 `127.0.0.1:9881` 运行统一推理服务 `asr_gpu/asr_server.py`，再由零显存占用反向桥接 `asr_gpu/desktop_asr.py` 主动经 TLSv1.2+ WSS 接入网关 `/pc/asr-v1`。GPU 电脑休眠或断开时，网关自动无缝降级至 `x-asr-cpu` / `sensevoice-cpu`。
+
+1. **网关侧准备独立 ASR 令牌**：全新初始化已自动生成 `private/asr`；已有旧部署在不改动现有证书与音箱配对的情况下执行：
+
+   ```sh
+   python setup_r1.py --init-asr
+   ```
+
+2. **桌面 GPU 电脑安装独立依赖并放置模型**（网关主环境 `requirements.txt` 保持轻量，无需安装 `torch`）：
+
+   ```powershell
+   # 在桌面 GPU 电脑为 asr_gpu/ 创建独立虚拟环境，安装 PyTorch CUDA 与 GPU 服务依赖
+   py -3.12 -m venv asr_gpu/.venv
+   .\asr_gpu\.venv\Scripts\python.exe -m pip install -r asr_gpu/requirements-gpu.txt
+   ```
+
+   - 下载 `Confucius4-R2T2-1.7B` 权重至 `models/confucius4-r2t2/`（推荐，支持 `/ws/stream` 原生流式与无 VAD 160 ms 分片识别）；或下载 `Qwen3-ASR-0.6B` 至 `models/qwen3-asr-0.6b/`（整句模式 `desktop-qwen3`）。也可通过环境变量 `DESKTOP_ASR_DIR` 指定自定义模型目录。
+   - 从网关 `private/` **仅**复制 `gateway.pem`、`host.txt` 与 `asr` 三份文件到桌面 GPU 电脑的 `private/` 目录（不要复制 `admin`、`pair` 或 `gateway.key`）。也可以改为显式设置环境变量 `R1_ASR_ENDPOINT=wss://<网关私有IPv4>:8443/pc/asr-v1`、`R1_CA_CERT`、`R1_ASR_TOKEN_FILE`（或 `R1_ASR_TOKEN`）。
+
+3. **启动 GPU 推理引擎与反向通道（Windows PowerShell）**：
+
+   ```powershell
+   # 1) 启动单实例 GPU 引擎（默认 BF16 + CUDA Graph，仅监听 127.0.0.1:9881）
+   # 可选：显存紧张时启用 decoder 权重量化（保持 audio_tower BF16）：
+   #   $env:DESKTOP_ASR_QUANT = 'int8'
+   # 可选：指定模型目录或本机回环端口：
+   #   $env:DESKTOP_ASR_DIR = './models/confucius4-r2t2'
+   #   $env:DESKTOP_ASR_PORT = '9881'
+   ./asr_gpu/start-asr-gpu.ps1
+
+   # 2) 启动零显存反向通道，主动连入局域网网关 /pc/asr-v1
+   ./asr_gpu/start-desktop-bridge.ps1
+
+   # 可选：仅校验本机 /health 与配置，不常驻连接
+   ./asr_gpu/start-desktop-bridge.ps1 -CheckOnly
+   ```
+
+4. **确认在线与故障切换**：打开网关控制台，在服务状态中确认桌面 ASR 在线且活跃后端为 `desktop-r2t2`（以及实际加载的模型与精度）；关闭桌面端后控制台会明确显示已降级至本地引擎，不会误报 GPU 在线。
+
+## 7. 本地音乐
 
 将有权使用的 **44.1 kHz、双声道、16 位 PCM WAV** 放入网关 `music/` 目录并重启，最多加载 100 首。支持控制台按钮、传统模式语音指令以及 MOSS Live 的 `r1_music` 工具控制。暂停超过 15 秒会主动释放连接但保留当前曲目索引，继续播放时自动恢复。
 
-## 7. 更换凭据与常见排查
+## 8. 更换凭据与常见排查
 
-- **更换管理员令牌（`private/admin`）**：停止网关，替换为新的 64 位小写随机十六进制（不可与 `private/pair` 相同），重启网关即可生效，无需重配对音箱。
+- **更换管理员令牌（`private/admin`）**：停止网关，替换为新的 64 位小写随机十六进制（不可与 `private/pair` 或 `private/asr` 相同），重启网关即可生效，无需重配对音箱。
+- **更换桌面 ASR 反向通道令牌（`private/asr`）**：停止网关与桌面桥接进程，将 `private/asr` 替换为新的 64 位小写随机十六进制（不可与 `private/admin` 或 `private/pair` 相同），同步至桌面 GPU 电脑并重启两端即可，无需重配对音箱。
 - **更换音箱配对令牌（`private/pair`）**：停止网关并替换为新的 64 位小写随机十六进制后重启网关。由于已配对的客户端在 `running` 或已保存旧令牌时会忽略 `pair_begin`，需先清除音箱端应用数据再执行 `-PairOnly`：
   ```sh
   printf 'pm clear local.voice.r1\nexit\n' | adb -s <音箱IP>:5555 shell sh
